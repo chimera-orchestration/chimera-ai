@@ -8,7 +8,7 @@ because an environment reaches a foreground session and nothing else (see `sessi
 | variable | set by | read by | absent |
 |---|---|---|---|
 | `CHIMERA_WORKSPACE` | the user's shell profile (doctor's `workspace-env` check prints the line) | `context.resolve_workspace`, and so every command | walk up from cwd to the nearest `kind: workspace` |
-| `_CH_COMPLETE` | the shell, per TAB | `chimera.git.completing` (mutes the git DEBUG trace), doctor's `shell-completion` check | not completing |
+| `_CH_COMPLETE` | the shell, per TAB | `chimera.completions.completing` (completes nothing rather than failing loudly), doctor's `shell-completion` check | not completing |
 | `_CHIMERA_COMPLETE` | as above, for the `chimera` entry point | as above | as above |
 
 `_CH_COMPLETE`/`_CHIMERA_COMPLETE` are Click's, named after chimera's own console scripts.
