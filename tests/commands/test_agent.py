@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import asdict, replace as replace_field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psutil
 import pytest
@@ -41,6 +41,7 @@ from chimera.commands.agent import (
     resume_target,
     scope_line,
     scoped,
+    seat_memory,
     shown,
     stop,
     under,
@@ -63,9 +64,22 @@ from tests.cli import (
     launched,
     launching,
     mock_programs,
+    memory_args,
     SESSION_ID,
     sources_lines,
 )
+
+
+def _workspace_with(tmpdir: TempDir, replace: Replacer, *worktrees: str) -> Path:
+    """
+    A pinned workspace holding the given ``<project>/worktrees/<goal>@<actor>`` dirs.
+    """
+    tmpdir.dump('ws/config.yaml', {'kind': 'workspace'})
+    ws = tmpdir.path / 'ws'
+    for worktree in worktrees:
+        (ws / worktree).mkdir(parents=True)
+    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+    return ws
 
 
 def _project_obj(directory: Path) -> Project:
@@ -133,6 +147,50 @@ def test_agent_background_carries_bypass_when_dangerous(tmpdir: TempDir, replace
         'fix the bug',
     ]
     compare(calls, expected=[(expected, worktree)])
+
+
+def test_agent_in_a_workspace_scopes_memory_to_its_seat(tmpdir: TempDir, replace: Replacer) -> None:
+    ws = _workspace_with(tmpdir, replace, 'proj/worktrees/g@agent', 'proj/worktrees/h@agent')
+    calls = _stub(replace)
+    agent(ws / 'proj' / 'worktrees' / 'g@agent', 'proj@g@agent')
+    agent(ws / 'proj' / 'worktrees' / 'h@agent', 'proj@h@agent')
+    agent(ws / 'proj' / 'worktrees' / 'g@agent', 'proj@g@agent')
+    argvs = [argv for argv, _ in cast(list[tuple[list[str], Path]], calls)]
+    compare(
+        [argv[-2:] for argv in argvs],
+        expected=[
+            memory_args(ws, 'proj@g@agent'),
+            memory_args(ws, 'proj@h@agent'),
+            memory_args(ws, 'proj@g@agent'),  # the same seat, the same notes
+        ],
+    )
+    assert argvs[0][-1] != argvs[1][-1]
+
+
+def test_resume_in_a_workspace_scopes_memory_to_its_seat(
+    tmpdir: TempDir, replace: Replacer
+) -> None:
+    # re-asserted on every revival: without it a resumed seat would fall back to the
+    # harness's repo-keyed default and lose sight of its own notes
+    ws = _workspace_with(tmpdir, replace, 'proj/worktrees/g@agent')
+    calls = _stub(replace)
+    resume(
+        ws / 'proj' / 'worktrees' / 'g@agent',
+        'proj@g@agent',
+        revival=Revival(Case.RESUME, 'session uuid-1 still has its transcript', id='uuid-1'),
+    )
+    expected = ['claude', '--resume', 'uuid-1', '--name', 'proj@g@agent']
+    compare(
+        calls,
+        expected=[
+            (expected + memory_args(ws, 'proj@g@agent'), ws / 'proj' / 'worktrees' / 'g@agent')
+        ],
+    )
+
+
+def test_seat_memory_is_none_outside_any_workspace(tmpdir: TempDir) -> None:
+    # a lone project has no state/ to hold it: the session keeps the harness's own default
+    assert seat_memory(tmpdir.makedir('wt'), 'proj@g@agent') is None
 
 
 def test_agent_refuses_when_a_session_is_live(tmpdir: TempDir, replace: Replacer) -> None:
@@ -772,6 +830,7 @@ def test_agent_resume_cli_with_passthrough(
         '--append-system-prompt-file',
         str(_agent_context(ws)),
         '--dangerously-skip-permissions',
+        *memory_args(ws, 'proj@g@agent'),
     ]
     command.run('agent', 'resume', '-g', 'g', '--', '--dangerously-skip-permissions').check(
         output=f'Resumed agent in {expected}',
@@ -818,6 +877,7 @@ def test_agent_resume_cli_resolves_the_session_through_the_archive(
         'proj@g@agent',
         '--append-system-prompt-file',
         str(context),
+        *memory_args(ws, 'proj@g@agent'),
     ]
     command.run('agent', 'resume', '-g', 'g').check(
         output=f'Resumed agent in {expected}',
@@ -1068,6 +1128,7 @@ class TestResumeCases:
             'proj@g@agent',
             '--append-system-prompt-file',
             str(context),
+            *memory_args(ws, 'proj@g@agent'),
             'carry on',
         ]
         command.run('agent', 'resume', '-g', 'g', 'carry on').check(
@@ -1119,12 +1180,13 @@ class TestResumeCases:
         why = f'the transcripts of {_FIRST}, {_SECOND} are gone, but agentsview holds {_SECOND}'
         run = command.run('agent', 'resume', '-g', 'g', '--dry')
         compare(
-            run.output.captured.strip().split('\n')[:8],
+            run.output.captured.strip().split('\n')[:9],
             expected=[
                 f'Would start a fresh agent in {worktree}: {why}',
                 f'case: recover — {why}',
                 'harness: claude',
                 'address: proj@g@agent',
+                f'memory: {ws / "state" / "memory" / "proj@g@agent"}',
                 'prompt: (interactive)',
                 *sources_lines(context_sources(ws, 'agent', pinned=(ws / 'proj').resolve()))[:3],
             ],
@@ -1217,6 +1279,7 @@ class TestResumeCases:
                         'proj@g@agent',
                         '--append-system-prompt-file',
                         str(context),
+                        *memory_args(ws, 'proj@g@agent'),
                         'start over',
                     ],
                     worktree,
@@ -1235,7 +1298,9 @@ class TestResumeCases:
         compare(run.output.captured.strip(), expected=f'Resumed agent in {worktree}')
         resumed = ['claude', '--resume', 'uuid-1234', '--name', 'proj@g@agent']
         context = ['--append-system-prompt-file', str(_agent_context(ws))]
-        compare(calls, expected=[([*resumed, *context], worktree)])
+        compare(
+            calls, expected=[([*resumed, *context, *memory_args(ws, 'proj@g@agent')], worktree)]
+        )
 
     def test_live_is_still_refused_and_dry_says_so(
         self, tmpdir: TempDir, replace: Replacer, command: Command
@@ -1829,6 +1894,7 @@ def test_agent_start_cli_model_from_workspace_config(
         'ws-model',
         '--append-system-prompt-file',
         str(context),
+        *memory_args(ws, 'proj@g@agent'),
     ]
     command.run('agent', 'start', '-g', 'g').check(
         output=f'Launched agent in {expected}',
@@ -1940,6 +2006,7 @@ def test_agent_start_cli_injects_rendered_context(
         'proj@g@agent',
         '--append-system-prompt-file',
         str(context),
+        *memory_args(ws, 'proj@g@agent'),
     ]
     command.run('agent', 'start', '-g', 'g').check(
         output=f'Launched agent in {expected_wt}',
@@ -2007,6 +2074,7 @@ def test_agent_start_cli_dry_previews_without_launching(
                 f'Would launch agent in {expected_wt}',
                 'harness: claude  model: opus',
                 'address: proj@g@agent',
+                f'memory: {ws / "state" / "memory" / "proj@g@agent"}',
                 'prompt: do it',
                 *sources_lines(sources),
                 f'context: {context}',
@@ -2062,6 +2130,7 @@ def test_agent_resume_cli_dry_previews_the_archived_session(
                 'case: resume — session uuid-1234 still has its transcript',
                 'harness: claude',
                 'address: proj@g@agent',
+                f'memory: {ws / "state" / "memory" / "proj@g@agent"}',
                 'prompt: (interactive)',
                 'passthrough: --verbose',
                 *sources_lines(context_sources(ws, 'agent', pinned=project.resolve())),

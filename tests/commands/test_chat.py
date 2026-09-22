@@ -24,6 +24,7 @@ from tests.cli import (
     context_sources,
     launched,
     launching,
+    memory_args,
     SESSION_ID,
     sources_lines,
 )
@@ -136,7 +137,8 @@ class TestChat:
             calls,
             expected=[
                 (
-                    ['claude', '--resume', 'uuid-the-captains-last-session', '--name', '@@captain'],
+                    ['claude', '--resume', 'uuid-the-captains-last-session', '--name', '@@captain']
+                    + memory_args(ws, '@@captain'),
                     ws,
                 )
             ],
@@ -152,11 +154,54 @@ class TestChat:
         calls = _stub(replace)
         revival = Revival(Case.LOST, 'the transcript of uuid-pruned is gone', lost=(lost,))
         chat(ws, str(Captain()), 'pick up', resume=True, revival=revival)
-        compare(calls, expected=[(['claude', '--bg', '--name', '@@captain', 'pick up'], ws)])
+        compare(
+            calls,
+            expected=[
+                (
+                    [
+                        'claude',
+                        '--bg',
+                        '--name',
+                        '@@captain',
+                        *memory_args(ws, '@@captain'),
+                        'pick up',
+                    ],
+                    ws,
+                )
+            ],
+        )
         with Archive.open(ws / 'state' / 'archive.db') as store:
             claim = store.claim_launch('claude', ws, now=datetime.now(timezone.utc))
         assert claim is not None
         compare(claim.address, expected='@@captain')
+
+    def test_captain_and_manager_get_their_own_memory(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        # the field case: both seats sit in the one workspace repo, so the harness's
+        # repo-keyed default had them writing the same MEMORY.md over each other
+        tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+        replace.in_environ('CHIMERA_WORKSPACE', str(tmpdir / 'lycia'))
+        ws = tmpdir.path / 'lycia'
+        project = tmpdir.makedir('lycia/proj')
+        calls = _stub(replace)
+        chat(ws, str(Captain()))
+        chat(project, 'proj@@manager')
+        compare(
+            calls,
+            expected=[
+                (
+                    ['claude', '--session-id', SESSION_ID, '--name', '@@captain']
+                    + memory_args(ws, '@@captain'),
+                    ws,
+                ),
+                (
+                    ['claude', '--session-id', SESSION_ID, '--name', 'proj@@manager']
+                    + memory_args(ws, 'proj@@manager'),
+                    project,
+                ),
+            ],
+        )
 
     def test_refuses_when_the_chat_itself_is_live(self, tmpdir: TempDir, replace: Replacer) -> None:
         ws = tmpdir.makedir('lycia')
@@ -245,6 +290,7 @@ def test_chat_cli_launches_the_captain(
         'opus',
         '--append-system-prompt-file',
         str(context),
+        *memory_args(ws, '@@captain'),
     ]
     run.check(
         output=f'Launched chat @@captain in {ws}',
@@ -301,6 +347,7 @@ def test_chat_cli_project_scope(tmpdir: TempDir, replace: Replacer, command: Com
         'proj@@manager',
         '--append-system-prompt-file',
         str(context),
+        *memory_args(ws, 'proj@@manager'),
     ]
     command.run('chat').check(
         output=f'Launched chat proj@@manager in {project}',
@@ -370,6 +417,7 @@ def test_chat_cli_manager_layers_project_role_directives(
         'proj@@manager',
         '--append-system-prompt-file',
         str(context),
+        *memory_args(ws, 'proj@@manager'),
     ]
     command.run('chat').check(
         output=f'Launched chat proj@@manager in {Path.cwd()}',
@@ -492,6 +540,7 @@ def test_chat_cli_resume(tmpdir: TempDir, replace: Replacer, command: Command) -
         '@@captain',
         '--append-system-prompt-file',
         str(context),
+        *memory_args(ws, '@@captain'),
     ]
     run.check(
         output=f'Resumed chat @@captain in {ws}',
@@ -562,6 +611,7 @@ def test_chat_cli_resume_fresh_previews_a_briefed_manager(
                 f'case: lost — {why}',
                 'harness: claude',
                 'address: proj@@manager',
+                f'memory: {ws / "state" / "memory" / "proj@@manager"}',
                 'prompt: (interactive)',
                 *sources_lines(context_sources(ws, 'manager', pinned=project)),
                 f'context: {context}',
@@ -617,6 +667,7 @@ def test_chat_cli_dry_previews_without_launching(
                 f'Would launch chat @@captain in {ws}',
                 'harness: claude',
                 'address: @@captain',
+                f'memory: {ws / "state" / "memory" / "@@captain"}',
                 'prompt: (interactive)',
                 *sources_lines(context_sources(ws, 'captain')),
                 f'context: {context}',
@@ -671,6 +722,7 @@ def test_chat_cli_dry_previews_beside_the_live_chat(
                 "note: chat '@@captain' is already live — a real launch would refuse",
                 'harness: claude',
                 'address: @@captain',
+                f'memory: {ws / "state" / "memory" / "@@captain"}',
                 'prompt: (interactive)',
                 *sources_lines(context_sources(ws, 'captain')),
                 f'context: {context}',
@@ -729,6 +781,7 @@ def test_chat_cli_dry_project_scope_leads_with_the_manager_role(
                 f'Would launch chat proj@@manager in {project}',
                 'harness: claude',
                 'address: proj@@manager',
+                f'memory: {ws / "state" / "memory" / "proj@@manager"}',
                 'prompt: (interactive)',
                 *sources_lines(context_sources(ws, 'manager', pinned=project)),
                 f'context: {context}',

@@ -5,7 +5,13 @@ from loguru import logger
 
 from chimera.addresses import Manager
 from chimera.agents.registry import AgentSpec
-from chimera.commands.agent import Revival, record_launch, refuse_restricted, resume_target
+from chimera.commands.agent import (
+    Revival,
+    record_launch,
+    refuse_restricted,
+    resume_target,
+    seat_memory,
+)
 from chimera.config import UserError
 from chimera.context import Scope
 from chimera.dry import Dry
@@ -69,7 +75,10 @@ def chat(
     reports instead of refusing — the returned note, echoed with the preview: a preview
     mutates nothing, and the scope's chat being live is its normal state, so refusing
     would make the preview unreachable exactly when it's wanted (the other launchers'
-    liveness checks live inside the launch the ``dry`` switch already skips).
+    liveness checks live inside the launch the ``dry`` switch already skips). The seat's
+    memory dir (``commands.agent.seat_memory``) rides along, as on every launcher: the
+    captain and the managers all sit in the one workspace repo, which is exactly the
+    case the harness's per-repository default collapsed into one shared ``MEMORY.md``.
 
     A resume does what ``revival`` says, resolving it through the archive when the caller
     hasn't — the caller rendering the context must, since a revival that replaces lost
@@ -85,6 +94,7 @@ def chat(
         # mutable and, across the address grammar change, was not even the name the
         # session had been launched under — and nothing to revive refuses (see resume_target)
         revival = resume_target(cwd, spec.agent.platform, name)
+    memory = seat_memory(cwd, name)
     if revival is not None and revival.id is not None:
         dry(
             spec.agent.resume,
@@ -96,6 +106,7 @@ def chat(
             id=revival.id,
             model=spec.model,
             context=context,
+            memory=memory,
         )
     else:
         dry(record_launch, cwd, name, spec)  # a resume takes nothing new — see agent.resume
@@ -108,6 +119,7 @@ def chat(
             dangerous,
             model=spec.model,
             context=context,
+            memory=memory,
         )
     if live:
         logger.bind(session=name).warning('chat: already live')
