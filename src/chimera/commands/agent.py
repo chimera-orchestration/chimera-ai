@@ -9,6 +9,7 @@ from loguru import logger
 from chimera.addresses import Actor, Address, Captain, Manager
 from chimera import session_index
 from chimera.agent_env import ai_session
+from chimera.addresses import SEP as ADDRESS_SEP
 from chimera.agents import BRANCHED, AgentSession
 from chimera.agents.context import memory_dir
 from chimera.agents.registry import AGENTS, AgentSpec
@@ -331,6 +332,24 @@ def seat_memory(cwd: Path, address: str) -> Path | None:
         return memory_dir(resolve_workspace(cwd), address)
     except NotInWorkspaceError:
         return None
+
+
+def seat_memories(cwd: Path, *segments: str) -> list[Path]:
+    """
+    Every seat memory dir whose address starts with ``segments`` joined by ``@`` and a trailing
+    ``@``; ``[]`` outside a workspace.
+
+    ``(project, goal)`` names a goal's actors (``<project>@<goal>@*``), ``(project,)`` every
+    seat of a project (``<project>@*`` — its goals' actors and its manager). Read off the
+    disk rather than rebuilt from the branches that still exist, so a seat whose refs were
+    dropped by hand is still found. The workspace is resolved once for the whole set.
+    """
+    try:
+        workspace = resolve_workspace(cwd)
+    except NotInWorkspaceError:
+        return []
+    pattern = ADDRESS_SEP.join(segments) + ADDRESS_SEP + '*'
+    return sorted(path for path in (workspace / 'state' / 'memory').glob(pattern) if path.is_dir())
 
 
 def agent(

@@ -4,8 +4,8 @@ from pathlib import Path
 from giterator import GitError
 from loguru import logger
 
-from chimera.addresses import Actor
-from chimera.commands.agent import seat_memory
+from chimera.addresses import SEP as ADDRESS_SEP
+from chimera.commands.agent import seat_memories
 from chimera.commands.worktree.rm import refuse_if_agents_running
 from chimera.config import UserError
 from chimera.git import Git
@@ -50,7 +50,7 @@ def rename(
     old name, so a rename that died half-way completes on re-run. A remote branch
     ``<remote>/<old>/<actor>`` is warned about but never changed — renaming it is the
     human's call. The renamed refs are logged before/after (see ``agent-docs/logging.md``).
-    With ``project`` (the name the goal's addresses carry) each actor's seat memory under
+    With ``project`` (the name the goal's addresses carry) the goal's seat memory under
     ``state/memory/`` follows too (see :func:`_move_memory`) — memory is keyed by address,
     so without this the renamed agent would come back to an empty directory.
     """
@@ -69,6 +69,7 @@ def rename(
     marks = _watermark_renames(git, old, new)
     moved: list[tuple[Path, Path]] = []
     warnings: list[str] = []
+    memory = _move_memory(worktrees_root, project, old, new, warnings)
     all_refs = [ref for pair in (*renames, *marks) for ref in pair]
     with git.ref_log('goal rename: refs', *all_refs, goal=old, renamed_to=new):
         for old_ref, new_ref in renames:
@@ -89,7 +90,6 @@ def rename(
         _rename_markers(git, old, new)
     if moved:
         logger.bind(moved={str(o): str(n) for o, n in moved}).info('goal rename: worktrees')
-    memory = _move_memory(worktrees_root, project, old, new, actors, warnings)
     warnings.extend(_remote_warnings(git, old, actors))
     warnings.extend(_upstream_warnings(git, renames))
     if warnings:  # what the rename found and left alone — on record, not just on the console
@@ -148,39 +148,37 @@ def _rename_markers(git: Git, old: str, new: str) -> None:
 
 
 def _move_memory(
-    worktrees_root: Path,
-    project: str | None,
-    old: str,
-    new: str,
-    actors: list[str],
-    warnings: list[str],
+    worktrees_root: Path, project: str | None, old: str, new: str, warnings: list[str]
 ) -> list[tuple[Path, Path]]:
     """
-    Carry each actor's seat memory (``state/memory/<project>@<old>@<actor>``) to the new name.
+    Carry the goal's seat memory (``state/memory/<project>@<old>@*``) to the new name.
 
-    Resolved as the launchers resolve it (:func:`chimera.commands.agent.seat_memory`), so
-    the directory moved is the one the sessions wrote to. Idempotent like the rest of the
-    rename: an actor with nothing under the old name moves nothing. A directory already
-    under the new name is a real collision of notes — both are left and warned about,
-    merging them is a human's call. An actor whose name can't form an address has none.
+    Found on disk (:func:`seat_memories`), so the directory moved is the one the sessions
+    wrote to, whatever the branches now say. Done *before* the refs and worktrees move:
+    once those are under the new name ``goal_actors(old)`` is empty and a re-run refuses,
+    so memory left for last could never be completed — moved first, a run that dies in
+    the git step leaves nothing a re-run can't finish. A directory already under the new
+    name is a real collision of notes — both are left and warned about, merging them is a
+    human's call — and a move the filesystem refuses is warned about too, never raised.
     """
     if project is None:
         return []
     moved: list[tuple[Path, Path]] = []
-    for actor in actors:
-        try:
-            source = seat_memory(worktrees_root, str(Actor(project, old, actor)))
-            target = seat_memory(worktrees_root, str(Actor(project, new, actor)))
-        except ValueError:
-            continue
-        if source is None or target is None or not source.is_dir():
-            continue
+    prefix = f'{project}{ADDRESS_SEP}{old}{ADDRESS_SEP}'
+    for source in seat_memories(worktrees_root, project, old):
+        target = source.with_name(
+            f'{project}{ADDRESS_SEP}{new}{ADDRESS_SEP}{source.name.removeprefix(prefix)}'
+        )
         if target.exists():
             warnings.append(
                 f'{target} already exists — {source} left in place; merge the two by hand'
             )
             continue
-        source.rename(target)
+        try:
+            source.rename(target)
+        except OSError as error:
+            warnings.append(f'{source} could not be moved to {target}: {error}')
+            continue
         moved.append((source, target))
     if moved:
         logger.bind(moved={str(o): str(n) for o, n in moved}).info('goal rename: memory')

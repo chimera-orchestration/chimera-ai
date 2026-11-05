@@ -178,8 +178,7 @@ class TestChat:
     def test_captain_and_manager_get_their_own_memory(
         self, tmpdir: TempDir, replace: Replacer
     ) -> None:
-        # the field case: both seats sit in the one workspace repo, so the harness's
-        # repo-keyed default had them writing the same MEMORY.md over each other
+        # the field case: one workspace repo, so both seats shared one MEMORY.md
         tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
         replace.in_environ('CHIMERA_WORKSPACE', str(tmpdir / 'lycia'))
         ws = tmpdir.path / 'lycia'

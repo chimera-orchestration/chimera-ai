@@ -5,10 +5,9 @@ from pathlib import Path
 
 from loguru import logger
 
-from chimera.addresses import Actor
 from chimera.agent_env import ai_session
 from chimera.agents import AgentSession
-from chimera.commands.agent import Stopped, live, seat_memory, stop
+from chimera.commands.agent import Stopped, live, seat_memories, stop
 from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.git import Git
@@ -36,6 +35,7 @@ class RemoveResult:
     removed: tuple[Path, ...] = ()  # worktrees swept
     stopped: tuple[AgentSession, ...] = ()  # live sessions stopped before the sweep
     reaped: tuple[Straggler, ...] = ()  # processes stopped sessions had left running
+    memory: tuple[Path, ...] = ()  # seat memory dirs swept (``project`` given)
 
 
 def remove(
@@ -73,7 +73,7 @@ def remove(
     still be recovered from the log. Under ``dry`` the same discovery and safety checks
     run but nothing is stopped or deleted (so no refs change and no ref line is logged);
     the return is still what *would* go. With ``project`` (the name the goal's addresses
-    carry) each actor's seat memory under ``state/memory/`` goes too (see
+    carry) the goal's seat memory under ``state/memory/`` goes too (see
     :func:`_clear_memory`); without it no address can be built and memory is left alone.
     """
     git = Git(repo)
@@ -113,11 +113,12 @@ def remove(
         for ref in sync_refs:
             dry(git, 'update-ref', '-d', ref)
         _clear_markers(git, goal, dry)
-    _clear_memory(worktrees_root, project, goal, worktrees, dry)
+    memory = _clear_memory(worktrees_root, project, goal, dry)
     return RemoveResult(
         tuple(removed),
         tuple(session for each in stopped for session in each.sessions),
         tuple(straggler for each in stopped for straggler in each.reaped) + tuple(swept),
+        memory,
     )
 
 
@@ -142,32 +143,34 @@ def _clear_markers(git: Git, goal: str, dry: Dry) -> None:
 
 
 def _clear_memory(
-    worktrees_root: Path, project: str | None, goal: str, actors: Iterable[str], dry: Dry
-) -> None:
+    worktrees_root: Path, project: str | None, goal: str, dry: Dry
+) -> tuple[Path, ...]:
     """
-    Remove each actor's seat memory (``state/memory/<project>@<goal>@<actor>``).
+    Remove the goal's seat memory (``state/memory/<project>@<goal>@*``); return what went.
 
     Scratch notes keyed by an address that no longer names anything: left behind, every
-    goal ever finished would keep a directory. Not recoverable from the log — unlike a
-    ref, a directory has no sha to record — so the line names what went. Resolved the
-    way the launchers resolved it (:func:`chimera.commands.agent.seat_memory`), so it is
-    the very directory the sessions wrote to; an actor whose name can't form an address
-    (a reserved role name on a stray branch) simply has no memory to sweep.
+    goal ever finished would keep a directory. Found on disk (:func:`seat_memories`), not
+    rebuilt from the actors still having a branch, so a goal swept by hand is swept here
+    too. Not recoverable from the log — unlike a ref, a directory has no sha to record —
+    so the line names what went, and the return lets ``--dry`` say what would. Runs after
+    the git sweep and must not undo its report: a directory that won't go (a symlink,
+    someone else's permissions) is warned about and left, never raised.
     """
     if project is None:
-        return
-    removed: list[str] = []
-    for actor in actors:
+        return ()
+    cleared: list[Path] = []
+    for path in seat_memories(worktrees_root, project, goal):
         try:
-            address = str(Actor(project, goal, actor))
-        except ValueError:
-            continue
-        path = seat_memory(worktrees_root, address)
-        if path is not None and path.is_dir():
             dry(shutil.rmtree, path)
-            removed.append(str(path))
-    if removed and not dry.on:
-        logger.bind(goal=goal, memory=removed).info('worktree rm: memory')
+        except OSError as error:
+            logger.bind(goal=goal, memory=str(path), error=str(error)).warning(
+                'worktree rm: memory not removed'
+            )
+            continue
+        cleared.append(path)
+    if cleared and not dry.on:
+        logger.bind(goal=goal, memory=[str(p) for p in cleared]).info('worktree rm: memory')
+    return tuple(cleared)
 
 
 def live_problems(worktrees: Iterable[Path]) -> list[str]:

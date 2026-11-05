@@ -449,7 +449,7 @@ class Claude(Agent):
         The same test :func:`_settings_args` applies at launch, exposed so a ``--dry``
         preview can say what the launch would do instead of guessing.
         """
-        return _passes_settings(extra)
+        return _passes(extra, SETTINGS_FLAG)
 
     def session_id_from_env(self) -> str | None:
         """``$CLAUDE_CODE_SESSION_ID`` — claude stamps it into every process it spawns.
@@ -804,9 +804,7 @@ def _lead_args(extra: Sequence[str], model: str | None, context: Path | None) ->
     injecting the rendered launch context before turn 1 with the repo left untouched.
     """
     lead: list[str] = []
-    if model is not None and not any(
-        arg == '--model' or arg.startswith('--model=') for arg in extra
-    ):
+    if model is not None and not _passes(extra, '--model'):
         lead += ['--model', model]
     if context is not None:
         lead += ['--append-system-prompt-file', str(context)]
@@ -843,11 +841,11 @@ def _session_args(
     return [*lead, *extra, *allow]
 
 
-def _passes_settings(extra: Sequence[str]) -> bool:
+def _passes(extra: Sequence[str], flag: str) -> bool:
     """
-    Whether the passthrough carries its own ``--settings`` (either spelling).
+    Whether the passthrough carries ``flag``, in either spelling (``--x v`` or ``--x=v``).
     """
-    return any(arg == SETTINGS_FLAG or arg.startswith(f'{SETTINGS_FLAG}=') for arg in extra)
+    return any(arg == flag or arg.startswith(f'{flag}=') for arg in extra)
 
 
 def _settings_args(memory: Path | None, extra: Sequence[str]) -> list[str]:
@@ -864,7 +862,7 @@ def _settings_args(memory: Path | None, extra: Sequence[str]) -> list[str]:
     """
     if memory is None:
         return []
-    if _passes_settings(extra):
+    if _passes(extra, SETTINGS_FLAG):
         logger.bind(memory=str(memory)).warning(
             'agent: seat memory displaced by passthrough --settings'
         )

@@ -170,8 +170,7 @@ def test_agent_in_a_workspace_scopes_memory_to_its_seat(tmpdir: TempDir, replace
 def test_resume_in_a_workspace_scopes_memory_to_its_seat(
     tmpdir: TempDir, replace: Replacer
 ) -> None:
-    # re-asserted on every revival: without it a resumed seat would fall back to the
-    # harness's repo-keyed default and lose sight of its own notes
+    # re-asserted on every revival, or a resumed seat falls back to the repo-keyed default
     ws = _workspace_with(tmpdir, replace, 'proj/worktrees/g@agent')
     calls = _stub(replace)
     resume(

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from giterator import Git
@@ -170,37 +171,41 @@ def _seated_goal(tmpdir: TempDir, repo: Repo, replace: Replacer) -> tuple[Path, 
 
 
 class TestSeatMemory:
-    def test_moves_each_actors_memory_dir(
+    def test_moves_the_goals_memory_dirs(
         self, tmpdir: TempDir, git_repo: Repo, replace: Replacer, full_logs: LogCapture
     ) -> None:
-        # memory is keyed by address, so a renamed goal's agent would otherwise come back
-        # to an empty directory with its notes stranded under the old name
+        # keyed by address, so a renamed agent would otherwise come back to an empty dir
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
-        old_agent = tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n').parent
-        tmpdir.write(ws / 'state/memory/proj@g@human/MEMORY.md', '- human note\n')
+        memory = ws / 'state' / 'memory'
+        tmpdir.write(memory / 'proj@g@agent/MEMORY.md', '- note\n')
+        tmpdir.write(memory / 'proj@g@human/MEMORY.md', '- human note\n')
+        tmpdir.write(memory / 'proj@gg@agent/MEMORY.md', '- other goal\n')
         result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
-        new_agent = ws / 'state' / 'memory' / 'proj@h@agent'
         compare(
             result.memory,
             expected=[
-                (old_agent, new_agent),
-                (ws / 'state/memory/proj@g@human', ws / 'state/memory/proj@h@human'),
+                (memory / 'proj@g@agent', memory / 'proj@h@agent'),
+                (memory / 'proj@g@human', memory / 'proj@h@human'),
             ],
         )
-        tmpdir.compare(['proj@h@agent', 'proj@h@human'], path='lycia/state/memory', recursive=False)
-        compare((new_agent / 'MEMORY.md').read_text(), expected='- note\n')
+        tmpdir.compare(
+            ['proj@gg@agent', 'proj@h@agent', 'proj@h@human'],
+            path='lycia/state/memory',
+            recursive=False,
+        )
+        compare((memory / 'proj@h@agent' / 'MEMORY.md').read_text(), expected='- note\n')
         full_logs.check_present(
             {
                 'level': 'INFO',
                 'moved': {
-                    str(old_agent): str(new_agent),
-                    str(ws / 'state/memory/proj@g@human'): str(ws / 'state/memory/proj@h@human'),
+                    str(memory / 'proj@g@agent'): str(memory / 'proj@h@agent'),
+                    str(memory / 'proj@g@human'): str(memory / 'proj@h@human'),
                 },
                 'message': 'goal rename: memory',
             }
         )
 
-    def test_an_actor_with_no_memory_moves_nothing(
+    def test_a_goal_with_no_memory_moves_nothing(
         self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
     ) -> None:
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
@@ -224,24 +229,52 @@ class TestSeatMemory:
         )
         compare((ws / 'state/memory/proj@g@agent/MEMORY.md').read_text(), expected='- old\n')
 
-    def test_a_stray_actor_that_cannot_form_an_address_has_no_memory(
+    def test_a_move_the_filesystem_refuses_is_a_warning_not_a_crash(
         self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
     ) -> None:
-        # a reserved role name on a hand-made branch: no address, so nothing to move
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
-        git_repo('branch', 'g/manager', 'main')
-        tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+        source = tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n').parent
+
+        def refuse(self: Path, target: Path) -> Path:
+            raise PermissionError('read-only')
+
+        replace.on_class(Path.rename, refuse)
         result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
+        compare(result.memory, expected=[])
         compare(
-            result.memory,
-            expected=[(ws / 'state/memory/proj@g@agent', ws / 'state/memory/proj@h@agent')],
+            result.warnings,
+            expected=[
+                f'{source} could not be moved to {ws / "state/memory/proj@h@agent"}: read-only'
+            ],
         )
-        compare(Git(git_repo.path).branches(), expected=['h/agent', 'h/human', 'h/manager', 'main'])
+        compare(result.branches, expected=[('g/agent', 'h/agent'), ('g/human', 'h/human')])
+
+    def test_memory_moves_before_the_refs_so_a_half_done_rename_completes(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        # once the refs are renamed goal_actors(old) is empty and a re-run refuses
+        ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
+        tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+        boom = RuntimeError('died in the git step')
+
+        def die(self: Git, *args: str, **kw: Any) -> str:
+            if args[:2] == ('branch', '-m'):
+                raise boom
+            return original(self, *args, **kw)
+
+        original = Git.__call__
+        replace.on_class(Git.__call__, die)
+        with ShouldRaise(boom):
+            rename(git_repo.path, worktrees, 'g', 'h', project='proj')
+        tmpdir.compare(['proj@h@agent'], path='lycia/state/memory', recursive=False)
+        replace.restore()
+        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
+        compare(result.memory, expected=[])
+        compare(result.branches, expected=[('g/agent', 'h/agent'), ('g/human', 'h/human')])
 
     def test_without_a_project_memory_is_untouched(
         self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
     ) -> None:
-        # no address can be built, so nothing can be moved — the old layout's behaviour
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
         tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
         compare(rename(git_repo.path, worktrees, 'g', 'h').memory, expected=[])

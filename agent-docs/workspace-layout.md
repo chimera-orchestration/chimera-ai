@@ -253,12 +253,19 @@ none (its read-only wall blocks memory writes, and a per-errand directory would 
 run), as does a project standing outside any workspace; `--dry` shows the choice as a `memory:`
 line (`(harness default)` when nothing is handed over, `(displaced by passthrough --settings)`
 when the passthrough overrides it). Because the key is the address, the goal lifecycle carries
-the directory along: `ch goal rename` moves `state/memory/<project>@<old>@<actor>` to the new
-name for every actor (a directory already under the new name is left beside it with a warning —
-merging notes is a human's call), and `ch goal finish`/`goal merge` (and the errand sweep) remove
-each actor's directory with the goal — scratch notes keyed by an address that names nothing any
-more, logged on `worktree rm: memory` since, unlike a ref, a directory has no sha to recover
-from. Notes a seat wrote *before* this under the harness's repo-keyed default
+the directory along, finding it **on disk** (`commands.agent.seat_memories`, a glob over
+`state/memory/<project>@<goal>@*`) rather than rebuilding it from the actors that still have a
+branch, so a goal swept by hand is swept here too. `ch goal rename` moves every
+`<project>@<old>@<actor>` directory to the new name *before* touching refs or worktrees — once
+those are renamed `goal_actors(old)` is empty and a re-run refuses, so memory left for last could
+never be completed (a directory already under the new name is left beside it with a warning,
+merging notes being a human's call). `ch goal finish`/`goal merge` (and the errand sweep) remove
+the goal's directories with it, and `ch project rm` every seat of the project (`<project>@*`, the
+manager's included) — scratch notes keyed by an address that names nothing any more, logged on
+`worktree rm: memory`/`project rm: memory` since, unlike a ref, a directory has no sha to recover
+from, and named by `--dry` (`Would remove memory …`) for the same reason. Both steps run beside a
+git mutation already made, so a directory the filesystem won't move or delete is warned about
+and left, never raised. Notes a seat wrote *before* this under the harness's repo-keyed default
 (`~/.claude/projects/<slug>/memory/`) are not migrated — copy the ones worth keeping into the
 seat's directory by hand. This is scratch memory only: `knowledge/` stays the sanctioned durable
 store for project facts, and nothing moves between the two.

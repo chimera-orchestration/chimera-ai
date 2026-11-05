@@ -41,6 +41,7 @@ class MergeResult:
     stopped: tuple[AgentSession, ...] = ()  # agent sessions stopped before the sweep
     reaped: tuple[Straggler, ...] = ()  # processes stopped sessions had left running
     removed: tuple[Path, ...] = ()  # worktrees swept
+    memory: tuple[Path, ...] = ()  # seat memory dirs swept with them
 
 
 def merge(
@@ -128,6 +129,7 @@ def merge(
         tuple(session for each in stopped for session in each.sessions),
         tuple(straggler for each in stopped for straggler in each.reaped) + swept.reaped,
         swept.removed,
+        swept.memory,
     )
 
 

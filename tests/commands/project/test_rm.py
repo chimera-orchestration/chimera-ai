@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from giterator import Git
 from giterator.testing import Repo
-from testfixtures import Replacer, ShouldRaise, TempDir, compare
+from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 
 from chimera.agents import AgentSession
 from chimera.agents.claude import Claude
@@ -25,6 +25,37 @@ def _no_agents(replace: Replacer) -> None:
     replace.on_class(Claude.reported, lambda self, cwd=None: [])
     replace.in_module(live, lambda worktree: [])
     replace.in_module(live, lambda worktree: [], module=worktree_rm)
+
+
+def test_remove_force_sweeps_every_seat_of_the_project(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer, full_logs: LogCapture
+) -> None:
+    # the goals' actors and the manager alike name nothing once the project is gone
+    workspace, project = _project(tmpdir, git_repo, with_goal=True)
+    replace.in_environ('CHIMERA_WORKSPACE', str(workspace))
+    memory = workspace / 'state' / 'memory'
+    for address in ('myproj@g@agent', 'myproj@@manager', 'other@g@agent'):
+        tmpdir.write(memory / address / 'MEMORY.md', '- note\n')
+    compare(remove(workspace, 'myproj', force=True), expected=project)
+    tmpdir.compare(['other@g@agent'], path='lycia/state/memory', recursive=False)
+    full_logs.check_present(
+        {
+            'level': 'INFO',
+            'project': 'myproj',
+            'memory': [str(memory / 'myproj@@manager')],
+            'message': 'project rm: memory',
+        }
+    )
+
+
+def test_remove_dry_leaves_every_seats_memory(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer
+) -> None:
+    workspace, _ = _project(tmpdir, git_repo, with_goal=True)
+    replace.in_environ('CHIMERA_WORKSPACE', str(workspace))
+    tmpdir.write(workspace / 'state/memory/myproj@@manager/MEMORY.md', '- note\n')
+    remove(workspace, 'myproj', force=True, dry=Dry(True))
+    tmpdir.compare(['myproj@@manager'], path='lycia/state/memory', recursive=False)
 
 
 def _project(tmpdir: TempDir, repo: Repo, *, with_goal: bool = False) -> tuple[Path, Path]:

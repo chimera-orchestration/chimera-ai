@@ -562,19 +562,20 @@ def _dry_preview(
     context: Path | None,
     address: str,
     *,
-    memory: Path | None = None,
-    displaced: bool = False,
+    cwd: Path | None = None,
     sources: tuple[Source, ...] = (),
     target: str | None = None,
     out: Path | None = None,
 ) -> None:
     """What a --dry launch would do: the address it records, agent, prompt, passthrough, context.
 
-    ``memory`` is the seat's auto-memory dir the launch would hand the harness
-    (``commands.agent.seat_memory``) — ``(harness default)`` when it hands none, as an
-    errand does, or a project standing outside any workspace — and ``displaced`` says a
-    passthrough ``--settings`` would override it (``Agent.displaces_memory``), the
-    preview's counterpart of the WARNING the real launch lands. ``sources`` lists each glob
+    ``cwd`` is where the session would run, from which the seat's auto-memory dir is
+    resolved exactly as the launch resolves it (``commands.agent.seat_memory``) — the
+    line reads ``(harness default)`` when none would be handed over (``cwd`` omitted, as
+    an errand does, or a project standing outside any workspace) and ``(displaced by
+    passthrough --settings)`` when the passthrough's own settings would override it
+    (``Agent.displaces_memory``), the preview's counterpart of the WARNING a real launch
+    lands. ``sources`` lists each glob
     the render searched with its match count — a ``(0)`` is the silent dead end the
     preview exists to reveal: a directive in the wrong place, or a layer with nothing in
     it. ``target``/``out`` are errand's extra axes — the project dispatched into and where
@@ -587,9 +588,10 @@ def _dry_preview(
     # the address is what a real launch would put on record for the session to claim —
     # and therefore its role and its fence, which the address already encodes
     typer.echo(f'address: {address}')
+    memory = seat_memory(cwd, address) if cwd is not None else None
     if memory is None:
         typer.echo('memory: (harness default)')
-    elif displaced:
+    elif spec.agent.displaces_memory(extra):
         typer.echo('memory: (displaced by passthrough --settings)')
     else:
         typer.echo(f'memory: {memory}')
@@ -984,8 +986,7 @@ def review(
                 _passthrough(ctx),
                 context,
                 address,
-                memory=seat_memory(worktree, address),
-                displaced=spec.agent.displaces_memory(_passthrough(ctx)),
+                cwd=worktree,
                 sources=sources,
             )
 
@@ -1153,8 +1154,7 @@ def chat(
             _passthrough(ctx),
             context,
             name,
-            memory=seat_memory(cwd, name),
-            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
+            cwd=cwd,
             sources=rendered.sources,
         )
 
@@ -1433,7 +1433,7 @@ def worktree_rm(
     )
     _report_stopped(result.stopped, dry_run)
     _report_reaped(result.reaped, dry_run)
-    _report_removed(list(result.removed), goal, dry_run)
+    _report_removed(list(result.removed), goal, dry_run, result.memory)
 
 
 @worktree_app.command('ls', cls=LoggingCommand, help="List a project's worktrees.")
@@ -1502,8 +1502,7 @@ def goal_start(
             _passthrough(ctx),
             context,
             address,
-            memory=seat_memory(worktree, address),
-            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
+            cwd=worktree,
             sources=sources,
         )
 
@@ -1555,8 +1554,7 @@ def goal_adopt(
             _passthrough(ctx),
             context,
             address,
-            memory=seat_memory(worktree, address),
-            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
+            cwd=worktree,
             sources=sources,
         )
 
@@ -1688,7 +1686,7 @@ def goal_merge(
         typer.echo(f'{verb} {landed.branch} at {landed.where} (was {landed.was})')
     _report_stopped(result.stopped, dry_run)
     _report_reaped(result.reaped, dry_run)
-    _report_removed(list(result.removed), goal, dry_run)
+    _report_removed(list(result.removed), goal, dry_run, result.memory)
 
 
 @goal_app.command(
@@ -1756,7 +1754,7 @@ def goal_finish(
     )
     _report_stopped(result.stopped, dry_run)
     _report_reaped(result.reaped, dry_run)
-    _report_removed(list(result.removed), goal, dry_run)
+    _report_removed(list(result.removed), goal, dry_run, result.memory)
 
 
 @goal_app.command('ls', cls=LoggingCommand, help='List goals.')
@@ -1808,8 +1806,7 @@ def agent_start(
             _passthrough(ctx),
             context,
             name,
-            memory=seat_memory(worktree, name),
-            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
+            cwd=worktree,
             sources=sources,
         )
 
@@ -1871,8 +1868,7 @@ def agent_resume(
             _passthrough(ctx),
             context,
             name,
-            memory=seat_memory(worktree, name),
-            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
+            cwd=worktree,
             sources=sources,
         )
 
@@ -2205,11 +2201,15 @@ def hook_deliver() -> None:
         typer.echo(_msg_as_context(delivered))
 
 
-def _report_removed(removed: list[Path], goal: str, dry: Dry = Dry()) -> None:
+def _report_removed(
+    removed: list[Path], goal: str, dry: Dry = Dry(), memory: Sequence[Path] = ()
+) -> None:
     verb = dry.verb('Removed', 'Would remove')
     for worktree in removed:
         typer.echo(f'{verb} {worktree}')
-    if not removed:
+    for path in memory:  # the one deletion the log can't recover, so the preview names it
+        typer.echo(f'{verb} memory {path}')
+    if not removed and not memory:
         typer.echo(f'Nothing to remove for {goal}')
 
 

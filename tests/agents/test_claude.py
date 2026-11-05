@@ -1413,8 +1413,7 @@ class TestWrapper:
 
 class TestSeatMemory:
     def test_rides_as_an_inline_settings_json_before_the_passthrough(self) -> None:
-        # before, so a passthrough --settings replaces it wholesale (2.1.278 keeps the last
-        # one, no merge) instead of chimera reading the caller's settings into argv
+        # before, so a passthrough --settings replaces it wholesale rather than being read
         compare(
             _session_args(['--name', 'n'], None, ['--verbose'], False, memory=Path('/ws/m/n')),
             expected=[
@@ -1447,8 +1446,7 @@ class TestSeatMemory:
     def test_a_passthrough_settings_displaces_it_and_warns(
         self, extra: list[str], full_logs: LogCapture
     ) -> None:
-        # the caller's settings win wholesale: folding the seat dir in would mean reading
-        # their file and inlining it (env, apiKeyHelper, …) into argv and the launch log line
+        # folding the seat dir in would inline the caller's settings file into argv
         compare(
             _session_args(['--name', 'n'], None, extra, False, memory=Path('/m')),
             expected=['--name', 'n', *extra],
