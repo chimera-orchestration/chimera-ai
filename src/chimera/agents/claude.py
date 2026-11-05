@@ -69,7 +69,9 @@ one repo shares it (documented, and observed 2.1.278: a worktree's memory landed
 its main checkout's slug) — so every seat in a workspace, itself one repo, shared one
 ``MEMORY.md``. Passed as inline JSON through ``--settings``, it rides the argv and so
 reaches a ``--bg`` session too, where a launcher's environment never does. A relative
-value is silently ignored (observed), so the caller hands over an absolute path.
+value is silently ignored (observed), so the caller hands over an absolute path. A later
+``--settings`` replaces an earlier one wholesale (observed), which is why the token goes
+before the passthrough — see :func:`_settings_args`.
 """
 
 SETTINGS_FLAG = '--settings'
@@ -439,6 +441,15 @@ class Claude(Agent):
             )
             return names
         raise RunError('claude answered without listing its skills')
+
+    def displaces_memory(self, extra: Sequence[str]) -> bool:
+        """
+        Whether a passthrough ``--settings`` (either spelling) would displace seat memory.
+
+        The same test :func:`_settings_args` applies at launch, exposed so a ``--dry``
+        preview can say what the launch would do instead of guessing.
+        """
+        return _passes_settings(extra)
 
     def session_id_from_env(self) -> str | None:
         """``$CLAUDE_CODE_SESSION_ID`` — claude stamps it into every process it spawns.
@@ -812,10 +823,10 @@ def _session_args(
     memory: Path | None = None,
 ) -> list[str]:
     """
-    The claude argv tail: ``--bg`` when backgrounding, the lead, passthrough, settings, then prompt.
+    The claude argv tail: ``--bg`` when backgrounding, the lead, settings, passthrough, then prompt.
 
     The model/context lead is :func:`_lead_args`; the seat memory settings token that
-    follows the passthrough is :func:`_settings_args`.
+    precedes the passthrough is :func:`_settings_args`.
 
     With ``dangerous`` the session also gets ``--allow-dangerously-skip-permissions`` (unless
     ``extra`` already asks for bypass) so bypass-permissions mode is reachable with shift-tab.
@@ -825,58 +836,40 @@ def _session_args(
     availability is decided at *its* launch, so the flag has to ride the background launch too.
     The flag only enables the mode; the autonomous run keeps its resolved mode.
     """
-    lead = [*lead, *_lead_args(extra, model, context)]
+    lead = [*lead, *_lead_args(extra, model, context), *_settings_args(memory, extra)]
     allow = (ALLOW_BYPASS,) if dangerous and not _BYPASS_FLAGS.intersection(extra) else ()
-    tail = [*_settings_args(memory, extra), *allow]
     if prompt is not None:
-        return ['--bg', *lead, *extra, *tail, prompt]
-    return [*lead, *extra, *tail]
+        return ['--bg', *lead, *extra, *allow, prompt]
+    return [*lead, *extra, *allow]
+
+
+def _passes_settings(extra: Sequence[str]) -> bool:
+    """
+    Whether the passthrough carries its own ``--settings`` (either spelling).
+    """
+    return any(arg == SETTINGS_FLAG or arg.startswith(f'{SETTINGS_FLAG}=') for arg in extra)
 
 
 def _settings_args(memory: Path | None, extra: Sequence[str]) -> list[str]:
     """
     The ``--settings`` token carrying the seat's memory dir; nothing without one.
 
-    Emitted *after* the passthrough, because a later ``--settings`` replaces an earlier
-    one wholesale — verified on 2.1.278, no merging — so one the caller passed through
-    would otherwise silently discard the seat's memory. Instead it is folded in: the
-    passthrough's own settings (inline JSON or a file, the last one when repeated, as
-    claude itself keeps only the last) plus the memory dir, the caller's own
-    ``autoMemoryDirectory`` winning like an explicit ``--model`` does over the spec's.
+    Emitted *before* the passthrough, because a later ``--settings`` replaces an earlier
+    one wholesale (verified on 2.1.278, no merging): a caller's own ``--settings`` wins,
+    and the seat's memory is displaced — logged as a WARNING, since the session then
+    falls back to the harness's repository-keyed default. Folding the seat dir into the
+    caller's settings was rejected: it meant reading their settings file and inlining it
+    (an ``env`` block, an ``apiKeyHelper``) into argv, visible in ``ps`` and written into
+    the ``agent: launched`` log line.
     """
     if memory is None:
         return []
-    settings = _passthrough_settings(extra)
-    settings.setdefault(MEMORY_SETTING, str(memory))
-    return [SETTINGS_FLAG, json.dumps(settings)]
-
-
-def _passthrough_settings(extra: Sequence[str]) -> dict[str, object]:
-    """
-    The settings object the passthrough's last ``--settings`` names; ``{}`` when none.
-
-    Both spellings (``--settings X``, ``--settings=X``), the value either inline JSON or
-    a path to a JSON file, exactly as claude accepts them. Anything else refuses: claude
-    would refuse it too, and guessing what the caller meant would launch a session on
-    settings nobody asked for.
-    """
-    values = [
-        arg.removeprefix(f'{SETTINGS_FLAG}=')
-        if arg.startswith(f'{SETTINGS_FLAG}=')
-        else extra[i + 1]
-        for i, arg in enumerate(extra)
-        if arg.startswith(f'{SETTINGS_FLAG}=') or (arg == SETTINGS_FLAG and i + 1 < len(extra))
-    ]
-    if not values:
-        return {}
-    value = values[-1]
-    try:
-        loaded = json.loads(value if value.lstrip().startswith('{') else Path(value).read_text())
-    except (OSError, ValueError):
-        loaded = None
-    if not isinstance(loaded, dict):
-        raise UserError(f'{SETTINGS_FLAG} {value!r}: not a JSON object or a readable settings file')
-    return loaded
+    if _passes_settings(extra):
+        logger.bind(memory=str(memory)).warning(
+            'agent: seat memory displaced by passthrough --settings'
+        )
+        return []
+    return [SETTINGS_FLAG, json.dumps({MEMORY_SETTING: str(memory)})]
 
 
 def _print_args(

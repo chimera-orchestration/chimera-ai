@@ -263,6 +263,17 @@ class Agent(ABC):
         """
         ...
 
+    def displaces_memory(self, extra: Sequence[str]) -> bool:
+        """
+        Whether the passthrough ``extra`` would displace the ``memory`` a launch hands over.
+
+        A harness whose memory location is set through a channel the passthrough can
+        also reach (claude's ``--settings``) answers from the same test its launch
+        applies, so ``--dry`` can preview the displacement; a harness with no such
+        channel — or no memory store — keeps this default.
+        """
+        return False
+
     @abstractmethod
     def session_id_from_env(self) -> str | None:
         """The id of the session this very process is running inside, if any.

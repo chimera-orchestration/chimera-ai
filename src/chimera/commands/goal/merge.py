@@ -51,6 +51,7 @@ def merge(
     force: bool = False,
     fetch: bool = True,
     dry: Dry = Dry(),
+    project: str | None = None,
 ) -> MergeResult:
     """Land a finished goal on ``into`` (default: the repo's default branch), then clean up.
 
@@ -117,7 +118,7 @@ def merge(
         # SIGTERM landing must refuse here — the sweep below is forced, and an uncommitted
         # file it discarded would be the one loss the log couldn't recover
         _refuse_if_dirty(worktrees)
-    swept = remove(repo, worktrees_root, goal, force=True, fetch=False, dry=dry)
+    swept = remove(repo, worktrees_root, goal, force=True, fetch=False, dry=dry, project=project)
     return MergeResult(
         source,
         base,

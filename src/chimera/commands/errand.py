@@ -116,7 +116,7 @@ def errand(
         # logged and suppressed here, never allowed to displace that error
         if not keep:
             try:
-                _finish(repo, worktrees_root, goal, dry)
+                _finish(repo, worktrees_root, target, goal, dry)
             except Exception as sweep_error:
                 logger.bind(goal=goal, worktree=str(worktree), error=str(sweep_error)).warning(
                     'errand: cleanup failed'
@@ -124,7 +124,7 @@ def errand(
         raise
     if out is not None:
         dry(_write, name, out, report)
-    cleaned = False if keep else _finish(repo, worktrees_root, goal, dry)
+    cleaned = False if keep else _finish(repo, worktrees_root, target, goal, dry)
     return ErrandResult(goal=goal, worktree=worktree, out=out, report=report, cleaned=cleaned)
 
 
@@ -151,7 +151,7 @@ def _write(session: str, out: Path, report: str) -> None:
     ).info('errand: result')
 
 
-def _finish(repo: Path, worktrees_root: Path, goal: str, dry: Dry) -> bool:
+def _finish(repo: Path, worktrees_root: Path, target: str, goal: str, dry: Dry) -> bool:
     """Sweep the errand's goal through ``worktree rm``'s safety checks; False on refusal.
 
     A clean, trivially merged errand disappears; one that left work behind trips the
@@ -159,7 +159,7 @@ def _finish(repo: Path, worktrees_root: Path, goal: str, dry: Dry) -> bool:
     standing as an ordinary goal for ``ch goal finish``.
     """
     try:
-        remove(repo, worktrees_root, goal, fetch=False, dry=dry)
+        remove(repo, worktrees_root, goal, fetch=False, dry=dry, project=target)
     except UserError as error:
         logger.bind(goal=goal, refusal=str(error)).warning('errand: cleanup refused')
         return False

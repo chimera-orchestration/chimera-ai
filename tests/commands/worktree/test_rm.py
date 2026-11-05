@@ -288,6 +288,72 @@ def test_remove_sweeps_the_goals_sync_watermarks(tmpdir: TempDir, git_repo: Repo
     assert not description.exists()
 
 
+def test_remove_sweeps_each_actors_seat_memory(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer, full_logs: LogCapture
+) -> None:
+    # one directory per address under state/memory would otherwise outlive every goal
+    tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+    ws = tmpdir.path / 'lycia'
+    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+    worktrees = ws / 'proj' / 'worktrees'
+    add(git_repo.path, worktrees, goal='g', actors=('human', 'agent'))
+    agent_memory = tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n').parent
+    tmpdir.write(ws / 'state/memory/proj@g@human/MEMORY.md', '- note\n')
+    tmpdir.write(ws / 'state/memory/proj@other@agent/MEMORY.md', '- keep\n')
+    remove(git_repo.path, worktrees, 'g', project='proj')
+    tmpdir.compare(['proj@other@agent'], path='lycia/state/memory', recursive=False)
+    full_logs.check_present(
+        {
+            'level': 'INFO',
+            'goal': 'g',
+            'memory': [str(agent_memory), str(ws / 'state/memory/proj@g@human')],
+            'message': 'worktree rm: memory',
+        }
+    )
+
+
+def test_remove_skips_a_stray_actor_that_cannot_form_an_address(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer
+) -> None:
+    tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+    ws = tmpdir.path / 'lycia'
+    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+    worktrees = ws / 'proj' / 'worktrees'
+    add(git_repo.path, worktrees, goal='g')
+    git_repo('branch', 'g/manager', 'main')  # a reserved role name: no address, no memory
+    tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+    remove(git_repo.path, worktrees, 'g', project='proj')
+    assert not (ws / 'state' / 'memory' / 'proj@g@agent').exists()
+    compare(Git(git_repo.path).branches(), expected=['main'])
+
+
+def test_remove_dry_leaves_seat_memory(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer, full_logs: LogCapture
+) -> None:
+    tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+    ws = tmpdir.path / 'lycia'
+    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+    worktrees = ws / 'proj' / 'worktrees'
+    add(git_repo.path, worktrees, goal='g')
+    tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+    remove(git_repo.path, worktrees, 'g', project='proj', dry=Dry(True))
+    tmpdir.compare(['proj@g@agent'], path='lycia/state/memory', recursive=False)
+    assert not any(e.get('message') == 'worktree rm: memory' for e in full_logs.actual())
+
+
+def test_remove_without_a_project_leaves_seat_memory(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer
+) -> None:
+    tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+    ws = tmpdir.path / 'lycia'
+    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+    worktrees = ws / 'proj' / 'worktrees'
+    add(git_repo.path, worktrees, goal='g')
+    tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+    remove(git_repo.path, worktrees, 'g')
+    tmpdir.compare(['proj@g@agent'], path='lycia/state/memory', recursive=False)
+
+
 def test_remove_refuses_uncommitted_changes(tmpdir: TempDir, git_repo: Repo) -> None:
     worktrees = _goal(tmpdir, git_repo)
     (worktrees / 'g@agent' / 'scratch.txt').write_text('wip')

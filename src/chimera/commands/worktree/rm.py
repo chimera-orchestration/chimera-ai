@@ -1,12 +1,14 @@
+import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from loguru import logger
 
+from chimera.addresses import Actor
 from chimera.agent_env import ai_session
 from chimera.agents import AgentSession
-from chimera.commands.agent import Stopped, live, stop
+from chimera.commands.agent import Stopped, live, seat_memory, stop
 from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.git import Git
@@ -43,6 +45,7 @@ def remove(
     force: bool = False,
     fetch: bool = True,
     dry: Dry = Dry(),
+    project: str | None = None,
 ) -> RemoveResult:
     """
     Remove the goal's worktrees and branches; refuse on busy agents or unsaved work
@@ -69,7 +72,9 @@ def remove(
     at are logged first (see ``agent-docs/logging.md``), so a force-discarded branch can
     still be recovered from the log. Under ``dry`` the same discovery and safety checks
     run but nothing is stopped or deleted (so no refs change and no ref line is logged);
-    the return is still what *would* go.
+    the return is still what *would* go. With ``project`` (the name the goal's addresses
+    carry) each actor's seat memory under ``state/memory/`` goes too (see
+    :func:`_clear_memory`); without it no address can be built and memory is left alone.
     """
     git = Git(repo)
     registered = registered_worktrees(git)
@@ -108,6 +113,7 @@ def remove(
         for ref in sync_refs:
             dry(git, 'update-ref', '-d', ref)
         _clear_markers(git, goal, dry)
+    _clear_memory(worktrees_root, project, goal, worktrees, dry)
     return RemoveResult(
         tuple(removed),
         tuple(session for each in stopped for session in each.sessions),
@@ -133,6 +139,35 @@ def _clear_markers(git: Git, goal: str, dry: Dry) -> None:
     description = chimera / 'pr' / goal
     if description.is_file():
         dry(description.unlink)
+
+
+def _clear_memory(
+    worktrees_root: Path, project: str | None, goal: str, actors: Iterable[str], dry: Dry
+) -> None:
+    """
+    Remove each actor's seat memory (``state/memory/<project>@<goal>@<actor>``).
+
+    Scratch notes keyed by an address that no longer names anything: left behind, every
+    goal ever finished would keep a directory. Not recoverable from the log — unlike a
+    ref, a directory has no sha to record — so the line names what went. Resolved the
+    way the launchers resolved it (:func:`chimera.commands.agent.seat_memory`), so it is
+    the very directory the sessions wrote to; an actor whose name can't form an address
+    (a reserved role name on a stray branch) simply has no memory to sweep.
+    """
+    if project is None:
+        return
+    removed: list[str] = []
+    for actor in actors:
+        try:
+            address = str(Actor(project, goal, actor))
+        except ValueError:
+            continue
+        path = seat_memory(worktrees_root, address)
+        if path is not None and path.is_dir():
+            dry(shutil.rmtree, path)
+            removed.append(str(path))
+    if removed and not dry.on:
+        logger.bind(goal=goal, memory=removed).info('worktree rm: memory')
 
 
 def live_problems(worktrees: Iterable[Path]) -> list[str]:

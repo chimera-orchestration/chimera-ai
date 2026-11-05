@@ -563,6 +563,7 @@ def _dry_preview(
     address: str,
     *,
     memory: Path | None = None,
+    displaced: bool = False,
     sources: tuple[Source, ...] = (),
     target: str | None = None,
     out: Path | None = None,
@@ -571,7 +572,9 @@ def _dry_preview(
 
     ``memory`` is the seat's auto-memory dir the launch would hand the harness
     (``commands.agent.seat_memory``) — ``(harness default)`` when it hands none, as an
-    errand does, or a project standing outside any workspace. ``sources`` lists each glob
+    errand does, or a project standing outside any workspace — and ``displaced`` says a
+    passthrough ``--settings`` would override it (``Agent.displaces_memory``), the
+    preview's counterpart of the WARNING the real launch lands. ``sources`` lists each glob
     the render searched with its match count — a ``(0)`` is the silent dead end the
     preview exists to reveal: a directive in the wrong place, or a layer with nothing in
     it. ``target``/``out`` are errand's extra axes — the project dispatched into and where
@@ -584,7 +587,12 @@ def _dry_preview(
     # the address is what a real launch would put on record for the session to claim —
     # and therefore its role and its fence, which the address already encodes
     typer.echo(f'address: {address}')
-    typer.echo(f'memory: {memory}' if memory is not None else 'memory: (harness default)')
+    if memory is None:
+        typer.echo('memory: (harness default)')
+    elif displaced:
+        typer.echo('memory: (displaced by passthrough --settings)')
+    else:
+        typer.echo(f'memory: {memory}')
     typer.echo(f'prompt: {prompt}' if prompt is not None else 'prompt: (interactive)')
     if extra:
         typer.echo(f'passthrough: {" ".join(extra)}')
@@ -977,6 +985,7 @@ def review(
                 context,
                 address,
                 memory=seat_memory(worktree, address),
+                displaced=spec.agent.displaces_memory(_passthrough(ctx)),
                 sources=sources,
             )
 
@@ -1145,6 +1154,7 @@ def chat(
             context,
             name,
             memory=seat_memory(cwd, name),
+            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
             sources=rendered.sources,
         )
 
@@ -1418,7 +1428,9 @@ def worktree_rm(
 ) -> None:
     p = _project(ctx, project)
     dry_run = Dry(dry)
-    result = _worktree_remove(p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run)
+    result = _worktree_remove(
+        p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run, project=p.name
+    )
     _report_stopped(result.stopped, dry_run)
     _report_reaped(result.reaped, dry_run)
     _report_removed(list(result.removed), goal, dry_run)
@@ -1491,6 +1503,7 @@ def goal_start(
             context,
             address,
             memory=seat_memory(worktree, address),
+            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
             sources=sources,
         )
 
@@ -1543,6 +1556,7 @@ def goal_adopt(
             context,
             address,
             memory=seat_memory(worktree, address),
+            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
             sources=sources,
         )
 
@@ -1630,11 +1644,13 @@ def goal_rename(
     project: ProjectOpt = None,
 ) -> None:
     p = _project(ctx, project)
-    result = _goal_rename(p.repo, p.worktrees, old, new, Path.cwd())
+    result = _goal_rename(p.repo, p.worktrees, old, new, Path.cwd(), project=p.name)
     for old_ref, new_ref in result.branches:
         typer.echo(f'Renamed branch {old_ref} to {new_ref}')
     for old_wt, new_wt in result.worktrees:
         typer.echo(f'Moved {old_wt} to {new_wt}')
+    for old_mem, new_mem in result.memory:
+        typer.echo(f'Moved memory {old_mem} to {new_mem}')
     for warning in result.warnings:
         typer.echo(f'warning: {warning}')
     if result.cwd_moved_to is not None:
@@ -1659,7 +1675,9 @@ def goal_merge(
 ) -> None:
     p = _project(ctx, project)
     dry_run = Dry(dry)
-    result = _goal_merge(p.repo, p.worktrees, goal, into, force, fetch=not offline, dry=dry_run)
+    result = _goal_merge(
+        p.repo, p.worktrees, goal, into, force, fetch=not offline, dry=dry_run, project=p.name
+    )
     if result.fastforwarded:
         verb = dry_run.verb('Fast-forwarded', 'Would fast-forward')
         typer.echo(f'{verb} {result.into} to {result.source} ({result.sha})')
@@ -1733,7 +1751,9 @@ def goal_finish(
 ) -> None:
     p = _project(ctx, project)
     dry_run = Dry(dry)
-    result = _worktree_remove(p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run)
+    result = _worktree_remove(
+        p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run, project=p.name
+    )
     _report_stopped(result.stopped, dry_run)
     _report_reaped(result.reaped, dry_run)
     _report_removed(list(result.removed), goal, dry_run)
@@ -1789,6 +1809,7 @@ def agent_start(
             context,
             name,
             memory=seat_memory(worktree, name),
+            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
             sources=sources,
         )
 
@@ -1851,6 +1872,7 @@ def agent_resume(
             context,
             name,
             memory=seat_memory(worktree, name),
+            displaced=spec.agent.displaces_memory(_passthrough(ctx)),
             sources=sources,
         )
 

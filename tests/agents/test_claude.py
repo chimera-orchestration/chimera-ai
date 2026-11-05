@@ -1412,16 +1412,17 @@ class TestWrapper:
 
 
 class TestSeatMemory:
-    def test_rides_as_an_inline_settings_json_after_the_passthrough(self) -> None:
-        # after, because a later --settings replaces an earlier one wholesale (2.1.278)
+    def test_rides_as_an_inline_settings_json_before_the_passthrough(self) -> None:
+        # before, so a passthrough --settings replaces it wholesale (2.1.278 keeps the last
+        # one, no merge) instead of chimera reading the caller's settings into argv
         compare(
             _session_args(['--name', 'n'], None, ['--verbose'], False, memory=Path('/ws/m/n')),
             expected=[
                 '--name',
                 'n',
-                '--verbose',
                 '--settings',
                 '{"autoMemoryDirectory": "/ws/m/n"}',
+                '--verbose',
             ],
         )
 
@@ -1442,78 +1443,35 @@ class TestSeatMemory:
     def test_none_adds_nothing(self) -> None:
         compare(_session_args(['--name', 'n'], None, [], False), expected=['--name', 'n'])
 
-    def test_a_passthrough_settings_json_is_folded_in_not_lost(self) -> None:
+    @pytest.mark.parametrize('extra', [['--settings', '{"theme": "dark"}'], ['--settings=s.json']])
+    def test_a_passthrough_settings_displaces_it_and_warns(
+        self, extra: list[str], full_logs: LogCapture
+    ) -> None:
+        # the caller's settings win wholesale: folding the seat dir in would mean reading
+        # their file and inlining it (env, apiKeyHelper, …) into argv and the launch log line
         compare(
-            _session_args(
-                ['--name', 'n'], None, ['--settings', '{"theme": "dark"}'], False, memory=Path('/m')
-            ),
-            expected=[
-                '--name',
-                'n',
-                '--settings',
-                '{"theme": "dark"}',
-                '--settings',
-                '{"theme": "dark", "autoMemoryDirectory": "/m"}',
-            ],
+            _session_args(['--name', 'n'], None, extra, False, memory=Path('/m')),
+            expected=['--name', 'n', *extra],
+        )
+        full_logs.check(
+            {
+                'level': 'WARNING',
+                'memory': '/m',
+                'message': 'agent: seat memory displaced by passthrough --settings',
+            }
         )
 
-    def test_a_passthrough_settings_file_is_folded_in_too(self, tmpdir: TempDir) -> None:
-        path = tmpdir.write('settings.json', '{"theme": "light"}')
-        compare(
-            _session_args(['--name', 'n'], None, [f'--settings={path}'], False, memory=Path('/m')),
-            expected=[
-                '--name',
-                'n',
-                f'--settings={path}',
-                '--settings',
-                '{"theme": "light", "autoMemoryDirectory": "/m"}',
-            ],
-        )
+    def test_no_warning_when_there_is_no_seat_memory_to_displace(
+        self, full_logs: LogCapture
+    ) -> None:
+        _session_args(['--name', 'n'], None, ['--settings', 'x'], False)
+        full_logs.check()
 
-    def test_an_explicit_passthrough_memory_dir_beats_the_seat(self) -> None:
-        compare(
-            _session_args(
-                ['--name', 'n'],
-                None,
-                ['--settings', '{"autoMemoryDirectory": "/mine"}'],
-                False,
-                memory=Path('/m'),
-            ),
-            expected=[
-                '--name',
-                'n',
-                '--settings',
-                '{"autoMemoryDirectory": "/mine"}',
-                '--settings',
-                '{"autoMemoryDirectory": "/mine"}',
-            ],
-        )
-
-    def test_only_the_last_passthrough_settings_counts_as_claude_does(self) -> None:
-        compare(
-            _session_args(
-                ['--name', 'n'],
-                None,
-                ['--settings', '{"a": 1}', '--settings', '{"b": 2}'],
-                False,
-                memory=Path('/m'),
-            )[-1],
-            expected='{"b": 2, "autoMemoryDirectory": "/m"}',
-        )
-
-    def test_an_unreadable_passthrough_settings_refuses(self) -> None:
-        with ShouldRaise(
-            UserError("--settings 'nonsense': not a JSON object or a readable settings file")
-        ):
-            _session_args(
-                ['--name', 'n'], None, ['--settings', 'nonsense'], False, memory=Path('/m')
-            )
-
-    def test_a_passthrough_settings_that_is_not_an_object_refuses(self) -> None:
-        with ShouldRaise(
-            UserError("--settings '[1]': not a JSON object or a readable settings file")
-        ):
-            _session_args(['--name', 'n'], None, ['--settings', '[1]'], False, memory=Path('/m'))
+    def test_displaces_memory_names_both_spellings(self) -> None:
+        assert Claude().displaces_memory(['--verbose', '--settings', 'x'])
+        assert Claude().displaces_memory(['--settings=x'])
+        assert not Claude().displaces_memory(['--verbose', '--settingsx'])
+        assert not Claude().displaces_memory([])
 
     def test_start_and_resume_both_carry_it(self, tmpdir: TempDir, replace: Replacer) -> None:
         Popen = _launched(replace)

@@ -1,9 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from giterator import GitError
 from loguru import logger
 
+from chimera.addresses import Actor
+from chimera.commands.agent import seat_memory
 from chimera.commands.worktree.rm import refuse_if_agents_running
 from chimera.config import UserError
 from chimera.git import Git
@@ -25,10 +27,16 @@ class RenameResult:
     worktrees: list[tuple[Path, Path]]  # (old path, new path) moved
     warnings: list[str]  # things left with the old name (remote branches, unregistered dirs)
     cwd_moved_to: Path | None  # where cwd now lives, when it was inside a moved worktree
+    memory: list[tuple[Path, Path]] = field(default_factory=list)  # seat memory dirs moved
 
 
 def rename(
-    repo: Path, worktrees_root: Path, old: str, new: str, cwd: Path | None = None
+    repo: Path,
+    worktrees_root: Path,
+    old: str,
+    new: str,
+    cwd: Path | None = None,
+    project: str | None = None,
 ) -> RenameResult:
     """Rename goal ``old`` to ``new`` across everything local; never touch a remote.
 
@@ -42,6 +50,9 @@ def rename(
     old name, so a rename that died half-way completes on re-run. A remote branch
     ``<remote>/<old>/<actor>`` is warned about but never changed — renaming it is the
     human's call. The renamed refs are logged before/after (see ``agent-docs/logging.md``).
+    With ``project`` (the name the goal's addresses carry) each actor's seat memory under
+    ``state/memory/`` follows too (see :func:`_move_memory`) — memory is keyed by address,
+    so without this the renamed agent would come back to an empty directory.
     """
     git = Git(repo)
     actors = sorted(goal_actors(git, worktrees_root, old))
@@ -78,11 +89,12 @@ def rename(
         _rename_markers(git, old, new)
     if moved:
         logger.bind(moved={str(o): str(n) for o, n in moved}).info('goal rename: worktrees')
+    memory = _move_memory(worktrees_root, project, old, new, actors, warnings)
     warnings.extend(_remote_warnings(git, old, actors))
     warnings.extend(_upstream_warnings(git, renames))
     if warnings:  # what the rename found and left alone — on record, not just on the console
         logger.bind(warnings=warnings).warning('goal rename: warnings')
-    return RenameResult(renames, moved, warnings, _cwd_moved_to(cwd, moved))
+    return RenameResult(renames, moved, warnings, _cwd_moved_to(cwd, moved), memory)
 
 
 def _validate_name(old: str, new: str) -> None:
@@ -133,6 +145,46 @@ def _rename_markers(git: Git, old: str, new: str) -> None:
             target = appending / f'{new}{SEP}{mover}'
             target.parent.mkdir(parents=True, exist_ok=True)
             marker.rename(target)
+
+
+def _move_memory(
+    worktrees_root: Path,
+    project: str | None,
+    old: str,
+    new: str,
+    actors: list[str],
+    warnings: list[str],
+) -> list[tuple[Path, Path]]:
+    """
+    Carry each actor's seat memory (``state/memory/<project>@<old>@<actor>``) to the new name.
+
+    Resolved as the launchers resolve it (:func:`chimera.commands.agent.seat_memory`), so
+    the directory moved is the one the sessions wrote to. Idempotent like the rest of the
+    rename: an actor with nothing under the old name moves nothing. A directory already
+    under the new name is a real collision of notes — both are left and warned about,
+    merging them is a human's call. An actor whose name can't form an address has none.
+    """
+    if project is None:
+        return []
+    moved: list[tuple[Path, Path]] = []
+    for actor in actors:
+        try:
+            source = seat_memory(worktrees_root, str(Actor(project, old, actor)))
+            target = seat_memory(worktrees_root, str(Actor(project, new, actor)))
+        except ValueError:
+            continue
+        if source is None or target is None or not source.is_dir():
+            continue
+        if target.exists():
+            warnings.append(
+                f'{target} already exists — {source} left in place; merge the two by hand'
+            )
+            continue
+        source.rename(target)
+        moved.append((source, target))
+    if moved:
+        logger.bind(moved={str(o): str(n) for o, n in moved}).info('goal rename: memory')
+    return moved
 
 
 def _remote_warnings(git: Git, old: str, actors: list[str]) -> list[str]:

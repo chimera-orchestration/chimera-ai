@@ -245,10 +245,20 @@ were writing one `MEMORY.md` over each other. The address is the seat, so it is 
 `@@captain`, `<project>@@manager`, `<project>@<goal>@<actor>` each get their own, and the same
 address resolves to the same directory on every start *and* resume (settings are read afresh
 per launch, so a revival re-asserts it). Gitignored and machine-local like the mailboxes beside
-it. `ch errand` deliberately passes none (its read-only wall blocks memory writes, and a
-per-errand directory would be empty every run), as does a project standing outside any
-workspace; `--dry` shows the choice as a `memory:` line (`(harness default)` when nothing is
-handed over). Notes a seat wrote *before* this under the harness's repo-keyed default
+it. The token goes *before* the `--` passthrough: a later `--settings` replaces an earlier one
+wholesale, so a caller's own `--settings` wins and seat memory is displaced — a WARNING at
+launch, never a fold-in, since merging would mean reading the caller's settings file (an `env`
+block, an `apiKeyHelper`) into argv and the launch log line. `ch errand` deliberately passes
+none (its read-only wall blocks memory writes, and a per-errand directory would be empty every
+run), as does a project standing outside any workspace; `--dry` shows the choice as a `memory:`
+line (`(harness default)` when nothing is handed over, `(displaced by passthrough --settings)`
+when the passthrough overrides it). Because the key is the address, the goal lifecycle carries
+the directory along: `ch goal rename` moves `state/memory/<project>@<old>@<actor>` to the new
+name for every actor (a directory already under the new name is left beside it with a warning —
+merging notes is a human's call), and `ch goal finish`/`goal merge` (and the errand sweep) remove
+each actor's directory with the goal — scratch notes keyed by an address that names nothing any
+more, logged on `worktree rm: memory` since, unlike a ref, a directory has no sha to recover
+from. Notes a seat wrote *before* this under the harness's repo-keyed default
 (`~/.claude/projects/<slug>/memory/`) are not migrated — copy the ones worth keeping into the
 seat's directory by hand. This is scratch memory only: `knowledge/` stays the sanctioned durable
 store for project facts, and nothing moves between the two.

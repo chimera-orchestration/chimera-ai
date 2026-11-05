@@ -128,8 +128,9 @@ def context_sources(
 def memory_args(workspace: Path, address: str) -> list[str]:
     """
     The ``--settings`` token a launch inside ``workspace`` carries for ``address``'s seat
-    memory — the harness's own memory dir is per git repository, so every seat in the one
-    workspace repo would otherwise share one (see ``agent-docs/workspace-layout.md``)."""
+    memory, placed before any passthrough — the harness's own memory dir is per git
+    repository, so every seat in the one workspace repo would otherwise share one (see
+    ``agent-docs/workspace-layout.md``)."""
     memory = workspace / 'state' / 'memory' / address
     return ['--settings', json.dumps({'autoMemoryDirectory': str(memory)})]
 

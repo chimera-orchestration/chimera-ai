@@ -341,8 +341,12 @@ second plain write replaced the first (2026-09-22).
 - **A relative value is silently ignored** — no warning, the default slug is used. Absolute only.
 - **A later `--settings` replaces an earlier one wholesale.** No key-merge: a first
   `{autoMemoryDirectory}` followed by `{autoMemoryEnabled: true}` fell back to the default
-  dir. Anything chimera sets this way must therefore come *after* a `--` passthrough, with
-  the passthrough's own settings folded in rather than shadowed.
+  dir. Chimera's token therefore goes *before* the `--` passthrough, so a caller's own
+  `--settings` wins outright and displaces seat memory (a WARNING at launch, a `memory:`
+  line under `--dry`). Folding the seat dir into the caller's settings instead was
+  rejected: it meant reading their settings file and inlining it — an `env` block, an
+  `apiKeyHelper` — into argv, visible in `ps` and written into the `agent: launched` log
+  line.
 - `CLAUDE_CODE_PROJECT_DIR_NAME` beside `CLAUDE_CONFIG_DIR` (2.1.234+) renames the slug too,
   but both are environment — one hop, never a `--bg` session — and the config dir drags auth
   and settings along with it. Not used.
@@ -450,10 +454,12 @@ identity without anything resting on it.
 
 **Memory is per seat, never per repository.** Every launcher hands the harness
 `<workspace>/state/memory/<address>` (`commands.agent.seat_memory` → `Agent.start`/`resume`'s
-`memory`; claude renders it as the `--settings` token above, after the passthrough), so the
+`memory`; claude renders it as the `--settings` token above, before the passthrough), so the
 captain, each manager and each goal agent keep their own notes; the same address resolves to
-the same directory on every start and resume. A project standing outside any workspace has no
-`state/` to hold one and keeps the harness default. `--dry` previews it as a `memory:` line.
+the same directory on every start and resume, `goal rename` carries it to the new address and
+`goal finish` sweeps it. A project standing outside any workspace has no `state/` to hold one
+and keeps the harness default; a passthrough `--settings` displaces it (WARNING). `--dry`
+previews either as a `memory:` line.
 
 **Liveness needs the `(pid, create_time)` pair**, captured at SessionStart and matched later —
 never an inequality. `Agent.stop` re-verifies immediately before signalling, since that is the

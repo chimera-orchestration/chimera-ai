@@ -157,6 +157,97 @@ class TestSyncState:
         )
 
 
+def _seated_goal(tmpdir: TempDir, repo: Repo, replace: Replacer) -> tuple[Path, Path]:
+    """
+    A goal ``g`` in project ``proj`` of a pinned workspace; returns (workspace, worktrees).
+    """
+    tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+    ws = tmpdir.path / 'lycia'
+    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+    worktrees = ws / 'proj' / 'worktrees'
+    add(repo.path, worktrees, goal='g', actors=('human', 'agent'))
+    return ws, worktrees
+
+
+class TestSeatMemory:
+    def test_moves_each_actors_memory_dir(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        # memory is keyed by address, so a renamed goal's agent would otherwise come back
+        # to an empty directory with its notes stranded under the old name
+        ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
+        old_agent = tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n').parent
+        tmpdir.write(ws / 'state/memory/proj@g@human/MEMORY.md', '- human note\n')
+        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
+        new_agent = ws / 'state' / 'memory' / 'proj@h@agent'
+        compare(
+            result.memory,
+            expected=[
+                (old_agent, new_agent),
+                (ws / 'state/memory/proj@g@human', ws / 'state/memory/proj@h@human'),
+            ],
+        )
+        tmpdir.compare(['proj@h@agent', 'proj@h@human'], path='lycia/state/memory', recursive=False)
+        compare((new_agent / 'MEMORY.md').read_text(), expected='- note\n')
+        full_logs.check_present(
+            {
+                'level': 'INFO',
+                'moved': {
+                    str(old_agent): str(new_agent),
+                    str(ws / 'state/memory/proj@g@human'): str(ws / 'state/memory/proj@h@human'),
+                },
+                'message': 'goal rename: memory',
+            }
+        )
+
+    def test_an_actor_with_no_memory_moves_nothing(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
+        compare(rename(git_repo.path, worktrees, 'g', 'h', project='proj').memory, expected=[])
+        assert not (ws / 'state' / 'memory').exists()
+
+    def test_leaves_a_dir_already_under_the_new_name_and_warns(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
+        tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- old\n')
+        tmpdir.write(ws / 'state/memory/proj@h@agent/MEMORY.md', '- new\n')
+        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
+        compare(result.memory, expected=[])
+        compare(
+            result.warnings,
+            expected=[
+                f'{ws / "state/memory/proj@h@agent"} already exists — '
+                f'{ws / "state/memory/proj@g@agent"} left in place; merge the two by hand'
+            ],
+        )
+        compare((ws / 'state/memory/proj@g@agent/MEMORY.md').read_text(), expected='- old\n')
+
+    def test_a_stray_actor_that_cannot_form_an_address_has_no_memory(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        # a reserved role name on a hand-made branch: no address, so nothing to move
+        ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
+        git_repo('branch', 'g/manager', 'main')
+        tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
+        compare(
+            result.memory,
+            expected=[(ws / 'state/memory/proj@g@agent', ws / 'state/memory/proj@h@agent')],
+        )
+        compare(Git(git_repo.path).branches(), expected=['h/agent', 'h/human', 'h/manager', 'main'])
+
+    def test_without_a_project_memory_is_untouched(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        # no address can be built, so nothing can be moved — the old layout's behaviour
+        ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
+        tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+        compare(rename(git_repo.path, worktrees, 'g', 'h').memory, expected=[])
+        tmpdir.compare(['proj@g@agent'], path='lycia/state/memory', recursive=False)
+
+
 class TestRemotes:
     def test_warns_about_a_remote_branch_but_leaves_it(
         self, tmpdir: TempDir, git_repo: Repo
@@ -319,6 +410,24 @@ class TestCli:
         )
         compare(Git(git_repo.path).branches(), expected=['h/agent', 'main'])
         tmpdir.compare(['h@agent'], path='worktrees', recursive=False)
+
+    def test_goal_rename_reports_moved_memory(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer, command: Command
+    ) -> None:
+        tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+        ws = tmpdir.path / 'lycia'
+        replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+        tmpdir.dump('lycia/proj/config.yaml', {'kind': 'project', 'repo': str(git_repo.path)})
+        os.chdir(ws / 'proj')
+        command.run('worktree', 'add', '--goal', 'g')
+        tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+        run = command.run('goal', 'rename', 'g', 'h')
+        compare(run.return_code, expected=0)
+        assert (
+            f'Moved memory {ws / "state/memory/proj@g@agent"} to {ws / "state/memory/proj@h@agent"}'
+            in run.output.captured.splitlines()
+        )
+        tmpdir.compare(['proj@h@agent'], path='lycia/state/memory', recursive=False)
 
     def test_goal_rename_warns_and_points_a_moved_cwd_home(
         self, tmpdir: TempDir, git_repo: Repo, command: Command

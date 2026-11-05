@@ -188,6 +188,49 @@ def test_resume_in_a_workspace_scopes_memory_to_its_seat(
     )
 
 
+def test_agent_passthrough_settings_displaces_seat_memory(
+    tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+) -> None:
+    ws = _workspace_with(tmpdir, replace, 'proj/worktrees/g@agent')
+    calls = _stub(replace)
+    worktree = ws / 'proj' / 'worktrees' / 'g@agent'
+    agent(worktree, 'proj@g@agent', extra=['--settings', '{"theme": "dark"}'])
+    expected = [
+        'claude',
+        '--session-id',
+        SESSION_ID,
+        '--name',
+        'proj@g@agent',
+        '--settings',
+        '{"theme": "dark"}',
+    ]
+    compare(calls, expected=[(expected, worktree)])
+    assert {
+        'level': 'WARNING',
+        'memory': str(ws / 'state' / 'memory' / 'proj@g@agent'),
+        'message': 'agent: seat memory displaced by passthrough --settings',
+    } in full_logs.actual()
+
+
+def test_agent_start_cli_dry_shows_memory_displaced_by_passthrough_settings(
+    tmpdir: TempDir, replace: Replacer, command: Command
+) -> None:
+    ws = tmpdir.makedir('lycia')
+    tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+    project = ws / 'proj'
+    (project / 'worktrees' / 'g@agent').mkdir(parents=True)
+    tmpdir.dump('lycia/proj/config.yaml', {'kind': 'project', 'repo': str(project)})
+    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
+    os.chdir(project)
+    calls = _stub(replace)
+    run = command.run('agent', 'start', '-g', 'g', '--dry', '--', '--settings=mine.json')
+    compare(run.return_code, expected=0)
+    lines = run.output.captured.splitlines()
+    assert 'memory: (displaced by passthrough --settings)' in lines
+    assert 'passthrough: --settings=mine.json' in lines
+    compare(calls, expected=[])  # previewed, never launched
+
+
 def test_seat_memory_is_none_outside_any_workspace(tmpdir: TempDir) -> None:
     # a lone project has no state/ to hold it: the session keeps the harness's own default
     assert seat_memory(tmpdir.makedir('wt'), 'proj@g@agent') is None
@@ -829,8 +872,8 @@ def test_agent_resume_cli_with_passthrough(
         'proj@g@agent',
         '--append-system-prompt-file',
         str(_agent_context(ws)),
-        '--dangerously-skip-permissions',
         *memory_args(ws, 'proj@g@agent'),
+        '--dangerously-skip-permissions',
     ]
     command.run('agent', 'resume', '-g', 'g', '--', '--dangerously-skip-permissions').check(
         output=f'Resumed agent in {expected}',

@@ -215,7 +215,10 @@ chore that *decides what the real run will produce* (`review`'s goal slug, `goal
 description) runs for real and caches its answer, keyed by its exact input, in the repo's
 shared git dir — the preview would otherwise name a goal or show a description the real run
 then words differently. The report names the target, then what would be
-injected: harness/model, prompt, passthrough, the context sources (each glob searched with
+injected: harness/model, the address, the seat memory dir (`(harness default)` when none is
+handed over, `(displaced by passthrough --settings)` when the passthrough's own settings would
+override it — see `agent-docs/workspace-layout.md`, *Seat memory*), prompt, passthrough, the
+context sources (each glob searched with
 its match count — a `(0)` names the dir a missing directive should have been in), and the
 full context text. Scope guards (e.g.
 chat's a-goal-never-chats refusal) still fire under `--dry` — the command would be wrong at any

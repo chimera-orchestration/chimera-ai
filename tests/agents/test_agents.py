@@ -12,6 +12,11 @@ from chimera.agents.claude import Claude
 from chimera.processes import process_create_time
 
 
+def test_a_harness_displaces_memory_only_when_it_says_so() -> None:
+    # the base answer: a harness with no settings channel the passthrough can reach
+    assert not Agent.displaces_memory(Claude(), ['--settings', 'x'])
+
+
 def test_short_is_the_leading_block_of_a_full_id() -> None:
     compare(
         AgentSession('abc12345-9f80-4c8e', 'n', 'idle', Path('/w'), None).short, expected='abc12345'
