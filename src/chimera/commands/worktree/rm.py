@@ -21,6 +21,7 @@ from chimera.worktrees import (
     is_dirty,
     is_merged,
     registered_worktrees,
+    require_valid_goal,
     worktree_path,
 )
 
@@ -35,7 +36,7 @@ class RemoveResult:
     removed: tuple[Path, ...] = ()  # worktrees swept
     stopped: tuple[AgentSession, ...] = ()  # live sessions stopped before the sweep
     reaped: tuple[Straggler, ...] = ()  # processes stopped sessions had left running
-    memory: tuple[Path, ...] = ()  # seat memory dirs swept (``project`` given)
+    memory: tuple[Path, ...] = ()  # seat memory dirs swept
 
 
 def remove(
@@ -45,7 +46,6 @@ def remove(
     force: bool = False,
     fetch: bool = True,
     dry: Dry = Dry(),
-    project: str | None = None,
 ) -> RemoveResult:
     """
     Remove the goal's worktrees and branches; refuse on busy agents or unsaved work
@@ -72,10 +72,10 @@ def remove(
     at are logged first (see ``agent-docs/logging.md``), so a force-discarded branch can
     still be recovered from the log. Under ``dry`` the same discovery and safety checks
     run but nothing is stopped or deleted (so no refs change and no ref line is logged);
-    the return is still what *would* go. With ``project`` (the name the goal's addresses
-    carry) the goal's seat memory under ``state/memory/`` goes too (see
-    :func:`_clear_memory`); without it no address can be built and memory is left alone.
+    the return is still what *would* go. The goal's seat memory under ``state/memory/``
+    goes too (see :func:`sweep_memory`), found by the address its sessions wrote under.
     """
+    require_valid_goal(goal)  # a glob or path character here must never reach the sweep
     git = Git(repo)
     registered = registered_worktrees(git)
     branches = set(git.branches())
@@ -113,7 +113,9 @@ def remove(
         for ref in sync_refs:
             dry(git, 'update-ref', '-d', ref)
         _clear_markers(git, goal, dry)
-    memory = _clear_memory(worktrees_root, project, goal, dry)
+    memory = sweep_memory(
+        worktrees_root, (project_of(worktrees_root), goal), dry, 'worktree rm: memory', goal=goal
+    )
     return RemoveResult(
         tuple(removed),
         tuple(session for each in stopped for session in each.sessions),
@@ -142,34 +144,40 @@ def _clear_markers(git: Git, goal: str, dry: Dry) -> None:
         dry(description.unlink)
 
 
-def _clear_memory(
-    worktrees_root: Path, project: str | None, goal: str, dry: Dry
+def project_of(worktrees_root: Path) -> str:
+    """
+    The project whose worktrees these are: the dir above ``worktrees/`` is the project dir,
+    and a project is named by its dir (``Project.name``) — the axis read off the location,
+    exactly as the launchers derived the address the seats were written under.
+    """
+    return worktrees_root.parent.name
+
+
+def sweep_memory(
+    cwd: Path, segments: tuple[str, ...], dry: Dry, message: str, **context: object
 ) -> tuple[Path, ...]:
     """
-    Remove the goal's seat memory (``state/memory/<project>@<goal>@*``); return what went.
+    Remove every seat memory dir under ``segments`` (see :func:`seat_memories`); return what went.
 
-    Scratch notes keyed by an address that no longer names anything: left behind, every
-    goal ever finished would keep a directory. Found on disk (:func:`seat_memories`), not
-    rebuilt from the actors still having a branch, so a goal swept by hand is swept here
-    too. Not recoverable from the log — unlike a ref, a directory has no sha to record —
-    so the line names what went, and the return lets ``--dry`` say what would. Runs after
-    the git sweep and must not undo its report: a directory that won't go (a symlink,
-    someone else's permissions) is warned about and left, never raised.
+    Scratch notes keyed by addresses that no longer name anything: left behind, every goal
+    (or project) ever removed would keep its directories. Not recoverable from the log —
+    unlike a ref, a directory has no sha to record — so the ``message`` line names what
+    went, and the return lets ``--dry`` say what would. Runs beside git mutations already
+    made and must not undo their report: a directory that won't go (a symlink, someone
+    else's permissions) is warned about and left, never raised.
     """
-    if project is None:
-        return ()
     cleared: list[Path] = []
-    for path in seat_memories(worktrees_root, project, goal):
+    for path in seat_memories(cwd, *segments):
         try:
             dry(shutil.rmtree, path)
         except OSError as error:
-            logger.bind(goal=goal, memory=str(path), error=str(error)).warning(
-                'worktree rm: memory not removed'
+            logger.bind(memory=str(path), error=str(error), **context).warning(
+                f'{message} not removed'
             )
             continue
         cleared.append(path)
     if cleared and not dry.on:
-        logger.bind(goal=goal, memory=[str(p) for p in cleared]).info('worktree rm: memory')
+        logger.bind(memory=[str(p) for p in cleared], **context).info(message)
     return tuple(cleared)
 
 

@@ -41,6 +41,7 @@ from chimera.commands.agent import (
     resume_target,
     scope_line,
     scoped,
+    seat_memories,
     seat_memory,
     shown,
     stop,
@@ -228,6 +229,29 @@ def test_agent_start_cli_dry_shows_memory_displaced_by_passthrough_settings(
     assert 'memory: (displaced by passthrough --settings)' in lines
     assert 'passthrough: --settings=mine.json' in lines
     compare(calls, expected=[])  # previewed, never launched
+
+
+def test_seat_memories_matches_segments_literally(tmpdir: TempDir, replace: Replacer) -> None:
+    # a glob character in a name must never widen a sweep onto another seat
+    ws = _workspace_with(tmpdir, replace)
+    for address in ('proj@g[1]@agent', 'proj@g1@agent', 'proj@g@agent'):
+        tmpdir.write(ws / 'state' / 'memory' / address / 'MEMORY.md', '- note\n')
+    compare(
+        seat_memories(ws, 'proj', 'g[1]'), expected=[ws / 'state' / 'memory' / 'proj@g[1]@agent']
+    )
+    compare(seat_memories(ws, 'proj', '*'), expected=[])
+    compare(
+        seat_memories(ws, 'proj'),
+        expected=[
+            ws / 'state' / 'memory' / 'proj@g1@agent',
+            ws / 'state' / 'memory' / 'proj@g@agent',
+            ws / 'state' / 'memory' / 'proj@g[1]@agent',
+        ],
+    )
+
+
+def test_seat_memories_is_empty_outside_any_workspace(tmpdir: TempDir) -> None:
+    compare(seat_memories(tmpdir.makedir('wt'), 'proj', 'g'), expected=[])
 
 
 def test_seat_memory_is_none_outside_any_workspace(tmpdir: TempDir) -> None:

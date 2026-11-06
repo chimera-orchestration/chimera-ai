@@ -37,6 +37,7 @@ from chimera.commands.agent import (
     resume_target,
     scope_line,
     scoped,
+    seat_memories,
     seat_memory,
     shown,
 )
@@ -979,13 +980,12 @@ def review(
         if dry:
             template = _source(_prompt_resolve(p.prompts, 'review'))
             filled = f' + --review {review_step!r}' if review_step is not None else ''
-            address = str(Actor(p.name, result.goal, AGENT))
             _dry_preview(
                 spec,
                 f'review template ({template}) + guardrail{filled}\n---\n{(result.prompt or '').rstrip()}\n---',
                 _passthrough(ctx),
                 context,
-                address,
+                str(Actor(p.name, result.goal, AGENT)),
                 cwd=worktree,
                 sources=sources,
             )
@@ -1281,9 +1281,14 @@ def project_rm(
     dry: DryOpt = False,
 ) -> None:
     dry_run = Dry(dry)
-    removed = _project_remove(resolve_workspace(Path.cwd()), name, force, dry_run)
+    workspace = resolve_workspace(Path.cwd())
+    memory = seat_memories(workspace, name)  # before the sweep, so --dry and the real run agree
+    removed = _project_remove(workspace, name, force, dry_run)
     if removed:
-        typer.echo(f'{dry_run.verb("Removed", "Would remove")} {removed}')
+        verb = dry_run.verb('Removed', 'Would remove')
+        typer.echo(f'{verb} {removed}')
+        for path in memory:  # the one deletion the log can't recover, so it is named
+            typer.echo(f'{verb} memory {path}')
     else:
         typer.echo(f'No project named {name} to remove')
 
@@ -1428,9 +1433,7 @@ def worktree_rm(
 ) -> None:
     p = _project(ctx, project)
     dry_run = Dry(dry)
-    result = _worktree_remove(
-        p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run, project=p.name
-    )
+    result = _worktree_remove(p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run)
     _report_stopped(result.stopped, dry_run)
     _report_reaped(result.reaped, dry_run)
     _report_removed(list(result.removed), goal, dry_run, result.memory)
@@ -1642,7 +1645,7 @@ def goal_rename(
     project: ProjectOpt = None,
 ) -> None:
     p = _project(ctx, project)
-    result = _goal_rename(p.repo, p.worktrees, old, new, Path.cwd(), project=p.name)
+    result = _goal_rename(p.repo, p.worktrees, old, new, Path.cwd())
     for old_ref, new_ref in result.branches:
         typer.echo(f'Renamed branch {old_ref} to {new_ref}')
     for old_wt, new_wt in result.worktrees:
@@ -1673,9 +1676,7 @@ def goal_merge(
 ) -> None:
     p = _project(ctx, project)
     dry_run = Dry(dry)
-    result = _goal_merge(
-        p.repo, p.worktrees, goal, into, force, fetch=not offline, dry=dry_run, project=p.name
-    )
+    result = _goal_merge(p.repo, p.worktrees, goal, into, force, fetch=not offline, dry=dry_run)
     if result.fastforwarded:
         verb = dry_run.verb('Fast-forwarded', 'Would fast-forward')
         typer.echo(f'{verb} {result.into} to {result.source} ({result.sha})')
@@ -1749,9 +1750,7 @@ def goal_finish(
 ) -> None:
     p = _project(ctx, project)
     dry_run = Dry(dry)
-    result = _worktree_remove(
-        p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run, project=p.name
-    )
+    result = _worktree_remove(p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run)
     _report_stopped(result.stopped, dry_run)
     _report_reaped(result.reaped, dry_run)
     _report_removed(list(result.removed), goal, dry_run, result.memory)

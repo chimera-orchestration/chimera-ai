@@ -339,6 +339,11 @@ second plain write replaced the first (2026-09-22).
   reaches a `--bg` session where a launcher's environment never does (verified: a `--bg`
   session wrote its redirected memory path back to a file). Claude creates the directory.
 - **A relative value is silently ignored** — no warning, the default slug is used. Absolute only.
+- **A bridge is unprobed.** A born-`--bg` session was verified to honour the token; a session
+  *backgrounded from the foreground* is relaunched by claude's own `--fork-session --resume`
+  relauncher, not from the parent's argv, so whether `autoMemoryDirectory` survives the fork is
+  **claimed by neither side** — a fork that dropped it would write to the repo-keyed default and
+  recreate the field case silently. Needs a live bridge and a version-stamped line here.
 - **A later `--settings` replaces an earlier one wholesale.** No key-merge: a first
   `{autoMemoryDirectory}` followed by `{autoMemoryEnabled: true}` fell back to the default
   dir. Chimera's token therefore goes *before* the `--` passthrough, so a caller's own

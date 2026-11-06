@@ -4,9 +4,9 @@ from pathlib import Path
 from giterator import GitError
 from loguru import logger
 
-from chimera.addresses import SEP as ADDRESS_SEP
+from chimera.addresses import Actor, Address
 from chimera.commands.agent import seat_memories
-from chimera.commands.worktree.rm import refuse_if_agents_running
+from chimera.commands.worktree.rm import project_of, refuse_if_agents_running
 from chimera.config import UserError
 from chimera.git import Git
 from chimera.worktrees import (
@@ -31,12 +31,7 @@ class RenameResult:
 
 
 def rename(
-    repo: Path,
-    worktrees_root: Path,
-    old: str,
-    new: str,
-    cwd: Path | None = None,
-    project: str | None = None,
+    repo: Path, worktrees_root: Path, old: str, new: str, cwd: Path | None = None
 ) -> RenameResult:
     """Rename goal ``old`` to ``new`` across everything local; never touch a remote.
 
@@ -50,10 +45,11 @@ def rename(
     old name, so a rename that died half-way completes on re-run. A remote branch
     ``<remote>/<old>/<actor>`` is warned about but never changed — renaming it is the
     human's call. The renamed refs are logged before/after (see ``agent-docs/logging.md``).
-    With ``project`` (the name the goal's addresses carry) the goal's seat memory under
-    ``state/memory/`` follows too (see :func:`_move_memory`) — memory is keyed by address,
-    so without this the renamed agent would come back to an empty directory.
+    The goal's seat memory under ``state/memory/`` follows too (see :func:`_move_memory`) —
+    memory is keyed by address, so without this the renamed agent would come back to an
+    empty directory.
     """
+    require_valid_goal(old)  # a glob or path character here must never reach the sweep
     git = Git(repo)
     actors = sorted(goal_actors(git, worktrees_root, old))
     if not actors:
@@ -69,25 +65,29 @@ def rename(
     marks = _watermark_renames(git, old, new)
     moved: list[tuple[Path, Path]] = []
     warnings: list[str] = []
-    memory = _move_memory(worktrees_root, project, old, new, warnings)
+    memory = _move_memory(worktrees_root, old, new, warnings)
     all_refs = [ref for pair in (*renames, *marks) for ref in pair]
-    with git.ref_log('goal rename: refs', *all_refs, goal=old, renamed_to=new):
-        for old_ref, new_ref in renames:
-            git('branch', '-m', old_ref, new_ref)
-        for actor in actors:
-            old_wt = worktree_path(worktrees_root, old, actor)
-            if old_wt.resolve() in registered:
-                new_wt = worktree_path(worktrees_root, new, actor)
-                git('worktree', 'move', str(old_wt), str(new_wt))
-                moved.append((old_wt, new_wt))
-            elif old_wt.is_dir():
-                warnings.append(
-                    f'{old_wt} is not a registered worktree — left in place (see ch doctor)'
-                )
-        for old_mark, new_mark in marks:
-            git('update-ref', new_mark, git.rev_parse(old_mark, short=False))
-            git('update-ref', '-d', old_mark)
-        _rename_markers(git, old, new)
+    try:
+        with git.ref_log('goal rename: refs', *all_refs, goal=old, renamed_to=new):
+            for old_ref, new_ref in renames:
+                git('branch', '-m', old_ref, new_ref)
+            for actor in actors:
+                old_wt = worktree_path(worktrees_root, old, actor)
+                if old_wt.resolve() in registered:
+                    new_wt = worktree_path(worktrees_root, new, actor)
+                    git('worktree', 'move', str(old_wt), str(new_wt))
+                    moved.append((old_wt, new_wt))
+                elif old_wt.is_dir():
+                    warnings.append(
+                        f'{old_wt} is not a registered worktree — left in place (see ch doctor)'
+                    )
+            for old_mark, new_mark in marks:
+                git('update-ref', new_mark, git.rev_parse(old_mark, short=False))
+                git('update-ref', '-d', old_mark)
+            _rename_markers(git, old, new)
+    except BaseException:
+        _restore_memory(memory)  # a rename that failed must leave memory where it found it
+        raise
     if moved:
         logger.bind(moved={str(o): str(n) for o, n in moved}).info('goal rename: worktrees')
     warnings.extend(_remote_warnings(git, old, actors))
@@ -148,27 +148,29 @@ def _rename_markers(git: Git, old: str, new: str) -> None:
 
 
 def _move_memory(
-    worktrees_root: Path, project: str | None, old: str, new: str, warnings: list[str]
+    worktrees_root: Path, old: str, new: str, warnings: list[str]
 ) -> list[tuple[Path, Path]]:
     """
     Carry the goal's seat memory (``state/memory/<project>@<old>@*``) to the new name.
 
     Found on disk (:func:`seat_memories`), so the directory moved is the one the sessions
-    wrote to, whatever the branches now say. Done *before* the refs and worktrees move:
-    once those are under the new name ``goal_actors(old)`` is empty and a re-run refuses,
-    so memory left for last could never be completed — moved first, a run that dies in
-    the git step leaves nothing a re-run can't finish. A directory already under the new
-    name is a real collision of notes — both are left and warned about, merging them is a
-    human's call — and a move the filesystem refuses is warned about too, never raised.
+    wrote to, whatever the branches now say; each dir's name is parsed as the address it
+    is and re-rendered under ``new``, never rebuilt by string surgery. Done *before* the
+    refs and worktrees move: once those are under the new name ``goal_actors(old)`` is
+    empty and a re-run refuses, so memory left for last could never be completed — moved
+    first, a run that dies in the git step is rolled back (:func:`_restore_memory`) and a
+    re-run completes. A directory already under the new name is a real collision of
+    notes — both are left and warned about, merging them is a human's call — and a move
+    the filesystem refuses is warned about too, never raised.
     """
-    if project is None:
-        return []
+    project = project_of(worktrees_root)
     moved: list[tuple[Path, Path]] = []
-    prefix = f'{project}{ADDRESS_SEP}{old}{ADDRESS_SEP}'
     for source in seat_memories(worktrees_root, project, old):
-        target = source.with_name(
-            f'{project}{ADDRESS_SEP}{new}{ADDRESS_SEP}{source.name.removeprefix(prefix)}'
-        )
+        try:
+            address = Address.parse(source.name)
+        except ValueError:
+            continue  # not a seat's directory, whatever put it there
+        target = source.with_name(str(Actor(project, new, address.actor)))
         if target.exists():
             warnings.append(
                 f'{target} already exists — {source} left in place; merge the two by hand'
@@ -183,6 +185,26 @@ def _move_memory(
     if moved:
         logger.bind(moved={str(o): str(n) for o, n in moved}).info('goal rename: memory')
     return moved
+
+
+def _restore_memory(moved: list[tuple[Path, Path]]) -> None:
+    """
+    Put moved memory dirs back after the git step failed, so a failed rename is memory-neutral.
+
+    Best-effort on the way out of an exception: a dir that won't move back is logged and
+    left, since the failure that got us here is the one worth raising.
+    """
+    for source, target in moved:
+        try:
+            target.rename(source)
+        except OSError as error:
+            logger.bind(memory=str(target), error=str(error)).warning(
+                'goal rename: memory not restored'
+            )
+    if moved:
+        logger.bind(restored={str(n): str(o) for o, n in moved}).warning(
+            'goal rename: memory rolled back'
+        )
 
 
 def _remote_warnings(git: Git, old: str, actors: list[str]) -> list[str]:

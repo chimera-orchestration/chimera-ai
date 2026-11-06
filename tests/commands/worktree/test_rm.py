@@ -311,7 +311,7 @@ def test_remove_sweeps_the_goals_seat_memory(
     )
     memory = ws / 'state' / 'memory'
     compare(
-        remove(git_repo.path, worktrees, 'g', project='proj'),
+        remove(git_repo.path, worktrees, 'g'),
         expected=RemoveResult(
             (worktrees / 'g@agent',), memory=(memory / 'proj@g@agent', memory / 'proj@g@human')
         ),
@@ -335,7 +335,7 @@ def test_remove_sweeps_memory_of_a_goal_already_removed_by_hand(
     git_repo('worktree', 'remove', str(worktrees / 'g@agent'))
     git_repo('branch', '-D', 'g/agent')
     compare(
-        remove(git_repo.path, worktrees, 'g', project='proj'),
+        remove(git_repo.path, worktrees, 'g'),
         expected=RemoveResult(memory=(ws / 'state' / 'memory' / 'proj@g@agent',)),
     )
     assert not (ws / 'state' / 'memory' / 'proj@g@agent').exists()
@@ -346,7 +346,7 @@ def test_remove_dry_names_the_memory_it_would_sweep_and_leaves_it(
 ) -> None:
     ws, worktrees = _seated(tmpdir, git_repo, replace, 'proj@g@agent')
     compare(
-        remove(git_repo.path, worktrees, 'g', project='proj', dry=Dry(True)),
+        remove(git_repo.path, worktrees, 'g', dry=Dry(True)),
         expected=RemoveResult(
             (worktrees / 'g@agent',), memory=(ws / 'state' / 'memory' / 'proj@g@agent',)
         ),
@@ -366,7 +366,7 @@ def test_remove_warns_and_carries_on_when_memory_will_not_go(
 
     replace.in_module(worktree_rm.shutil.rmtree, refuse)
     compare(
-        remove(git_repo.path, worktrees, 'g', project='proj'),
+        remove(git_repo.path, worktrees, 'g'),
         expected=RemoveResult((worktrees / 'g@agent',)),
     )
     full_logs.check_present(
@@ -396,12 +396,18 @@ def test_goal_finish_cli_dry_names_the_memory_it_would_sweep(
     tmpdir.compare(['proj@g@agent'], path='lycia/state/memory', recursive=False)
 
 
-def test_remove_without_a_project_leaves_seat_memory(
+def test_remove_refuses_a_goal_name_git_would_before_the_sweep(
     tmpdir: TempDir, git_repo: Repo, replace: Replacer
 ) -> None:
-    _, worktrees = _seated(tmpdir, git_repo, replace, 'proj@g@agent')
-    compare(remove(git_repo.path, worktrees, 'g').memory, expected=())
-    tmpdir.compare(['proj@g@agent'], path='lycia/state/memory', recursive=False)
+    # '*' names no goal but would glob every seat of the project
+    _seated(tmpdir, git_repo, replace, 'proj@g@agent', 'proj@h@agent', 'proj@@manager')
+    with ShouldRaise(UserError, match='goal'):
+        remove(git_repo.path, tmpdir.path / 'lycia' / 'proj' / 'worktrees', '*')
+    tmpdir.compare(
+        ['proj@@manager', 'proj@g@agent', 'proj@h@agent'],
+        path='lycia/state/memory',
+        recursive=False,
+    )
 
 
 def test_remove_refuses_uncommitted_changes(tmpdir: TempDir, git_repo: Repo) -> None:

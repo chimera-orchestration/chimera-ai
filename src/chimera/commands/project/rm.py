@@ -3,10 +3,8 @@ import shutil
 from pathlib import Path
 
 import yaml
-from loguru import logger
 
-from chimera.commands.agent import seat_memories
-from chimera.commands.worktree.rm import refuse_if_agents_running
+from chimera.commands.worktree.rm import refuse_if_agents_running, sweep_memory
 from chimera.commands.worktree.rm import remove as remove_worktrees
 from chimera.dry import Dry
 from chimera.git import Git
@@ -62,14 +60,10 @@ def remove(workspace: Path, name: str, force: bool = False, dry: Dry = Dry()) ->
         ]
     )
     for goal in sorted(existing):
-        remove_worktrees(repo, worktrees_root, goal, force=True, dry=dry, project=name)
-    # every seat the project ever had — its goals' actors and its manager — names
+        remove_worktrees(repo, worktrees_root, goal, force=True, dry=dry)
+    # every seat the project ever had — its manager, and any goal swept by hand — names
     # nothing once the project is gone
-    if memory := seat_memories(workspace, name):
-        for path in memory:
-            dry(shutil.rmtree, path)
-        if not dry.on:
-            logger.bind(project=name, memory=[str(p) for p in memory]).info('project rm: memory')
+    sweep_memory(workspace, (name,), dry, 'project rm: memory', project=name)
     dry(shutil.rmtree, project)
     return project
 

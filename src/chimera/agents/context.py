@@ -103,6 +103,13 @@ def materialize(workspace: Path, name: str, rendered: Rendered) -> Path | None:
     return path
 
 
+def memory_root(workspace: Path) -> Path:
+    """
+    Where every seat's auto-memory lives: ``<workspace>/state/memory`` — the one spelling.
+    """
+    return workspace / 'state' / 'memory'
+
+
 def memory_dir(workspace: Path, name: str) -> Path:
     """
     Where session ``name``'s auto-memory lives: ``<workspace>/state/memory/<address>``.
@@ -116,7 +123,7 @@ def memory_dir(workspace: Path, name: str) -> Path:
     harness silently ignores a relative one. Memory is the seat's own working notes —
     the durable store for project facts stays ``knowledge/``.
     """
-    return (workspace / 'state' / 'memory' / name).absolute()
+    return (memory_root(workspace) / name).absolute()
 
 
 def _dir_of(project: Project | None, sub: str) -> Path | None:

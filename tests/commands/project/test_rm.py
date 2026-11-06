@@ -285,6 +285,31 @@ def test_project_rm_cli_dry_previews(
     assert project.is_dir()  # untouched
 
 
+def test_project_rm_cli_dry_names_every_seats_memory(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer, command: Command
+) -> None:
+    workspace, project = _project(tmpdir, git_repo, with_goal=True)
+    replace.in_environ('CHIMERA_WORKSPACE', str(workspace))
+    memory = workspace / 'state' / 'memory'
+    for address in ('myproj@g@agent', 'myproj@@manager', 'other@g@agent'):
+        tmpdir.write(memory / address / 'MEMORY.md', '- note\n')
+    run = command.run('project', 'rm', 'myproj', '--force', '--dry')
+    compare(run.return_code, expected=0)
+    compare(
+        run.output.captured.strip().splitlines(),
+        expected=[
+            f'Would remove {project}',
+            f'Would remove memory {memory / "myproj@@manager"}',
+            f'Would remove memory {memory / "myproj@g@agent"}',
+        ],
+    )
+    tmpdir.compare(
+        ['myproj@@manager', 'myproj@g@agent', 'other@g@agent'],
+        path='lycia/state/memory',
+        recursive=False,
+    )
+
+
 def test_project_rm_cli_reports_nothing_to_remove(
     tmpdir: TempDir, replace: Replacer, command: Command
 ) -> None:

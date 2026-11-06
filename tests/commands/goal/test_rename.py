@@ -180,16 +180,22 @@ class TestSeatMemory:
         tmpdir.write(memory / 'proj@g@agent/MEMORY.md', '- note\n')
         tmpdir.write(memory / 'proj@g@human/MEMORY.md', '- human note\n')
         tmpdir.write(memory / 'proj@gg@agent/MEMORY.md', '- other goal\n')
-        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
+        tmpdir.makedir(memory / 'proj@g@')  # not an address: left alone
         compare(
-            result.memory,
-            expected=[
-                (memory / 'proj@g@agent', memory / 'proj@h@agent'),
-                (memory / 'proj@g@human', memory / 'proj@h@human'),
-            ],
+            rename(git_repo.path, worktrees, 'g', 'h'),
+            expected=RenameResult(
+                branches=[('g/agent', 'h/agent'), ('g/human', 'h/human')],
+                worktrees=[(worktrees / 'g@agent', worktrees / 'h@agent')],
+                warnings=[],
+                cwd_moved_to=None,
+                memory=[
+                    (memory / 'proj@g@agent', memory / 'proj@h@agent'),
+                    (memory / 'proj@g@human', memory / 'proj@h@human'),
+                ],
+            ),
         )
         tmpdir.compare(
-            ['proj@gg@agent', 'proj@h@agent', 'proj@h@human'],
+            ['proj@g@', 'proj@gg@agent', 'proj@h@agent', 'proj@h@human'],
             path='lycia/state/memory',
             recursive=False,
         )
@@ -209,7 +215,7 @@ class TestSeatMemory:
         self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
     ) -> None:
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
-        compare(rename(git_repo.path, worktrees, 'g', 'h', project='proj').memory, expected=[])
+        compare(rename(git_repo.path, worktrees, 'g', 'h').memory, expected=[])
         assert not (ws / 'state' / 'memory').exists()
 
     def test_leaves_a_dir_already_under_the_new_name_and_warns(
@@ -218,14 +224,18 @@ class TestSeatMemory:
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
         tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- old\n')
         tmpdir.write(ws / 'state/memory/proj@h@agent/MEMORY.md', '- new\n')
-        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
-        compare(result.memory, expected=[])
         compare(
-            result.warnings,
-            expected=[
-                f'{ws / "state/memory/proj@h@agent"} already exists — '
-                f'{ws / "state/memory/proj@g@agent"} left in place; merge the two by hand'
-            ],
+            rename(git_repo.path, worktrees, 'g', 'h'),
+            expected=RenameResult(
+                branches=[('g/agent', 'h/agent'), ('g/human', 'h/human')],
+                worktrees=[(worktrees / 'g@agent', worktrees / 'h@agent')],
+                warnings=[
+                    f'{ws / "state/memory/proj@h@agent"} already exists — '
+                    f'{ws / "state/memory/proj@g@agent"} left in place; merge the two by hand'
+                ],
+                cwd_moved_to=None,
+                memory=[],
+            ),
         )
         compare((ws / 'state/memory/proj@g@agent/MEMORY.md').read_text(), expected='- old\n')
 
@@ -239,45 +249,93 @@ class TestSeatMemory:
             raise PermissionError('read-only')
 
         replace.on_class(Path.rename, refuse)
-        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
-        compare(result.memory, expected=[])
         compare(
-            result.warnings,
-            expected=[
-                f'{source} could not be moved to {ws / "state/memory/proj@h@agent"}: read-only'
-            ],
+            rename(git_repo.path, worktrees, 'g', 'h'),
+            expected=RenameResult(
+                branches=[('g/agent', 'h/agent'), ('g/human', 'h/human')],
+                worktrees=[(worktrees / 'g@agent', worktrees / 'h@agent')],
+                warnings=[
+                    f'{source} could not be moved to {ws / "state/memory/proj@h@agent"}: read-only'
+                ],
+                cwd_moved_to=None,
+                memory=[],
+            ),
         )
-        compare(result.branches, expected=[('g/agent', 'h/agent'), ('g/human', 'h/human')])
 
-    def test_memory_moves_before_the_refs_so_a_half_done_rename_completes(
-        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    def test_a_failed_git_step_rolls_memory_back_and_a_rerun_completes(
+        self, tmpdir: TempDir, git_repo: Repo, full_logs: LogCapture, replace: Replacer
     ) -> None:
-        # once the refs are renamed goal_actors(old) is empty and a re-run refuses
+        # memory moves first (a re-run after the refs rename would refuse on goal_actors),
+        # so a git failure must put it back — and the fixture Replacer must stay armed
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
-        tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
+        memory = ws / 'state' / 'memory'
+        tmpdir.write(memory / 'proj@g@agent/MEMORY.md', '- note\n')
         boom = RuntimeError('died in the git step')
+        original = Git.__call__
 
         def die(self: Git, *args: str, **kw: Any) -> str:
             if args[:2] == ('branch', '-m'):
                 raise boom
             return original(self, *args, **kw)
 
-        original = Git.__call__
-        replace.on_class(Git.__call__, die)
-        with ShouldRaise(boom):
-            rename(git_repo.path, worktrees, 'g', 'h', project='proj')
-        tmpdir.compare(['proj@h@agent'], path='lycia/state/memory', recursive=False)
-        replace.restore()
-        result = rename(git_repo.path, worktrees, 'g', 'h', project='proj')
-        compare(result.memory, expected=[])
+        with Replacer() as nested:
+            nested.on_class(Git.__call__, die)
+            with ShouldRaise(boom):
+                rename(git_repo.path, worktrees, 'g', 'h')
+        tmpdir.compare(['proj@g@agent'], path='lycia/state/memory', recursive=False)
+        full_logs.check_present(
+            {
+                'level': 'WARNING',
+                'restored': {str(memory / 'proj@h@agent'): str(memory / 'proj@g@agent')},
+                'message': 'goal rename: memory rolled back',
+            }
+        )
+        result = rename(git_repo.path, worktrees, 'g', 'h')
+        compare(result.memory, expected=[(memory / 'proj@g@agent', memory / 'proj@h@agent')])
         compare(result.branches, expected=[('g/agent', 'h/agent'), ('g/human', 'h/human')])
 
-    def test_without_a_project_memory_is_untouched(
-        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    def test_a_rollback_the_filesystem_refuses_is_logged_not_raised_over_the_cause(
+        self, tmpdir: TempDir, git_repo: Repo, full_logs: LogCapture, replace: Replacer
     ) -> None:
         ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
+        memory = ws / 'state' / 'memory'
+        tmpdir.write(memory / 'proj@g@agent/MEMORY.md', '- note\n')
+        boom = RuntimeError('died in the git step')
+        original_call, original_rename = Git.__call__, Path.rename
+
+        def die(self: Git, *args: str, **kw: Any) -> str:
+            if args[:2] == ('branch', '-m'):
+                raise boom
+            return original_call(self, *args, **kw)
+
+        def refuse_restore(self: Path, target: Path) -> Path:
+            if target.name == 'proj@g@agent':  # only the move back
+                raise PermissionError('read-only')
+            return original_rename(self, target)
+
+        with Replacer() as nested:
+            nested.on_class(Git.__call__, die)
+            nested.on_class(Path.rename, refuse_restore)
+            with ShouldRaise(boom):
+                rename(git_repo.path, worktrees, 'g', 'h')
+        tmpdir.compare(['proj@h@agent'], path='lycia/state/memory', recursive=False)
+        full_logs.check_present(
+            {
+                'level': 'WARNING',
+                'memory': str(memory / 'proj@h@agent'),
+                'error': 'read-only',
+                'message': 'goal rename: memory not restored',
+            }
+        )
+
+    def test_a_goal_name_git_refuses_never_reaches_the_sweep(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        # '*' names no goal but would glob every seat of the project
+        ws, worktrees = _seated_goal(tmpdir, git_repo, replace)
         tmpdir.write(ws / 'state/memory/proj@g@agent/MEMORY.md', '- note\n')
-        compare(rename(git_repo.path, worktrees, 'g', 'h').memory, expected=[])
+        with ShouldRaise(UserError, match='goal'):
+            rename(git_repo.path, worktrees, '*', 'h')
         tmpdir.compare(['proj@g@agent'], path='lycia/state/memory', recursive=False)
 
 

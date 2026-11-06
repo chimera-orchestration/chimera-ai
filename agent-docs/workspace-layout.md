@@ -244,7 +244,8 @@ workspace is one repo holding every project dir, so `@@captain` and every `<proj
 were writing one `MEMORY.md` over each other. The address is the seat, so it is the key —
 `@@captain`, `<project>@@manager`, `<project>@<goal>@<actor>` each get their own, and the same
 address resolves to the same directory on every start *and* resume (settings are read afresh
-per launch, so a revival re-asserts it). Gitignored and machine-local like the mailboxes beside
+per launch, so a revival re-asserts it) — a `--fresh` replacement for a lost session included,
+so it starts on the notes the session it replaces left. Gitignored and machine-local like the mailboxes beside
 it. The token goes *before* the `--` passthrough: a later `--settings` replaces an earlier one
 wholesale, so a caller's own `--settings` wins and seat memory is displaced — a WARNING at
 launch, never a fold-in, since merging would mean reading the caller's settings file (an `env`
@@ -254,18 +255,23 @@ run), as does a project standing outside any workspace; `--dry` shows the choice
 line (`(harness default)` when nothing is handed over, `(displaced by passthrough --settings)`
 when the passthrough overrides it). Because the key is the address, the goal lifecycle carries
 the directory along, finding it **on disk** (`commands.agent.seat_memories`, a glob over
-`state/memory/<project>@<goal>@*`) rather than rebuilding it from the actors that still have a
-branch, so a goal swept by hand is swept here too. `ch goal rename` moves every
-`<project>@<old>@<actor>` directory to the new name *before* touching refs or worktrees — once
-those are renamed `goal_actors(old)` is empty and a re-run refuses, so memory left for last could
-never be completed (a directory already under the new name is left beside it with a warning,
-merging notes being a human's call). `ch goal finish`/`goal merge` (and the errand sweep) remove
-the goal's directories with it, and `ch project rm` every seat of the project (`<project>@*`, the
-manager's included) — scratch notes keyed by an address that names nothing any more, logged on
-`worktree rm: memory`/`project rm: memory` since, unlike a ref, a directory has no sha to recover
-from, and named by `--dry` (`Would remove memory …`) for the same reason. Both steps run beside a
-git mutation already made, so a directory the filesystem won't move or delete is warned about
-and left, never raised. Notes a seat wrote *before* this under the harness's repo-keyed default
+`state/memory/<project>@<goal>@*` with the segments escaped, so a name carrying a glob character
+can never widen a sweep onto another seat — and the sweeps run the goal through
+`require_valid_goal` first anyway) rather than rebuilding it from the actors that still have a
+branch, so a goal swept by hand is swept here too. The project is the dir above `worktrees/`
+(`worktree.rm.project_of`), the same location the launchers derived the address from, so no
+caller has to remember to pass it. `ch goal rename` moves every `<project>@<old>@<actor>`
+directory (each dir name parsed as the address it is) to the new name *before* touching refs or
+worktrees — once those are renamed `goal_actors(old)` is empty and a re-run refuses, so memory
+left for last could never be completed — and moves it back if the git step then fails, so a
+failed rename is memory-neutral and a re-run completes (a directory already under the new name
+is left beside it with a warning, merging notes being a human's call). `ch goal finish`/`goal
+merge` (and the errand sweep) remove the goal's directories with it, and `ch project rm` every
+seat of the project (`<project>@*`, the manager's included) — scratch notes keyed by an address
+that names nothing any more, logged on `worktree rm: memory`/`project rm: memory` since, unlike
+a ref, a directory has no sha to recover from, and named by `--dry` (`Would remove memory …`)
+for the same reason. Both steps run beside a git mutation already made, so a directory the
+filesystem won't move or delete is warned about and left, never raised. Notes a seat wrote *before* this under the harness's repo-keyed default
 (`~/.claude/projects/<slug>/memory/`) are not migrated — copy the ones worth keeping into the
 seat's directory by hand. This is scratch memory only: `knowledge/` stays the sanctioned durable
 store for project facts, and nothing moves between the two.

@@ -1,3 +1,4 @@
+import glob
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ from chimera import session_index
 from chimera.agent_env import ai_session
 from chimera.addresses import SEP as ADDRESS_SEP
 from chimera.agents import BRANCHED, AgentSession
-from chimera.agents.context import memory_dir
+from chimera.agents.context import memory_dir, memory_root
 from chimera.agents.registry import AGENTS, AgentSpec
 from chimera.archive import RECONCILED, ArchiveSession, Event, PendingLaunch, archive
 from chimera.config import NotInWorkspaceError, UserError
@@ -342,14 +343,16 @@ def seat_memories(cwd: Path, *segments: str) -> list[Path]:
     ``(project, goal)`` names a goal's actors (``<project>@<goal>@*``), ``(project,)`` every
     seat of a project (``<project>@*`` — its goals' actors and its manager). Read off the
     disk rather than rebuilt from the branches that still exist, so a seat whose refs were
-    dropped by hand is still found. The workspace is resolved once for the whole set.
+    dropped by hand is still found. The workspace is resolved once for the whole set. The
+    segments are matched literally — a name carrying a glob metacharacter must never widen
+    a sweep onto someone else's seat, whatever the seams upstream let through.
     """
     try:
         workspace = resolve_workspace(cwd)
     except NotInWorkspaceError:
         return []
-    pattern = ADDRESS_SEP.join(segments) + ADDRESS_SEP + '*'
-    return sorted(path for path in (workspace / 'state' / 'memory').glob(pattern) if path.is_dir())
+    pattern = glob.escape(ADDRESS_SEP.join(segments) + ADDRESS_SEP) + '*'
+    return sorted(path for path in memory_root(workspace).glob(pattern) if path.is_dir())
 
 
 def agent(
