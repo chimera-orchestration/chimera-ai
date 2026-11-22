@@ -58,6 +58,12 @@ If you run ``goal sync`` from a clean plain checkout of the project's
 repository, it finishes by checking the synced branch out there — you land
 *on* the work in one command.
 
+No checkout to land in yet? ``ch project checkout --goal <goal> [path]``
+stands one up on your ``human`` branch — at ``./<project>`` unless you name a
+path — creating the branch from the agent's work first if it doesn't exist
+(an existing one is checked out as it is, not advanced). Later
+``goal sync`` runs then land in that checkout like any other.
+
 Landing locally: ``goal merge``
 -------------------------------
 

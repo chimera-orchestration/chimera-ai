@@ -1160,22 +1160,40 @@ def project_push(
 @project_app.command(
     'checkout',
     cls=LoggingCommand,
-    help='Check out a branch (default: the default branch) as a plain worktree at <path>.',
+    help="Check out a branch (default: the default branch), or a goal's human branch (--goal), "
+    'as a plain worktree at [path] (default: ./<project>).',
 )
 @logs(_project_checkout)
 def project_checkout(
     ctx: typer.Context,
-    path: Annotated[Path, typer.Argument(help='Where to check the branch out')],
+    path: Annotated[
+        Path | None, typer.Argument(help='Where to check it out (default: ./<project>)')
+    ] = None,
     branch: Annotated[
         str | None,
         typer.Option('--branch', help='Branch to check out (default: the default branch)'),
     ] = None,
+    goal: Annotated[
+        str | None,
+        typer.Option(
+            '--goal',
+            '-g',
+            help="Check out the goal's human branch, created from its agent branch if absent",
+            autocompletion=complete_goal,
+        ),
+    ] = None,
     offline: OfflineOpt = False,
     project: ProjectOpt = None,
 ) -> None:
-    path = path.expanduser()
     p = _project(ctx, project)
-    branch, landed = _project_checkout(p.repo, p.worktrees, path, branch, fetch=not offline)
+    branch, landed = _project_checkout(
+        p.repo,
+        p.worktrees,
+        path.expanduser() if path else Path(p.name),
+        branch,
+        goal if goal is not None else _overrides(ctx).goal,
+        fetch=not offline,
+    )
     typer.echo(f'Checked out {branch} at {landed}')
 
 

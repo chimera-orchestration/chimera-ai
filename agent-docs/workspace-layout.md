@@ -470,11 +470,17 @@ worktree of the pushed branch there once the wiring is done — graduate and get
 in one command, as `project new`/`project add` offer (skipped under `--dry`).
 After it, nothing distinguishes the project from a URL-added one.
 
-`ch project checkout <path> [--branch <name>]` stands up a plain worktree of `--branch`
-(default: the default branch) at `<path>` — the discoverable name for `ch worktree add
-<branch> <path>`'s ad-hoc mode (below), for when the `--checkout` moment at
-`new`/`add`/`push` has passed. Everything (existing vs new branch, upstream wiring,
-refusing a path under `worktrees/`) is that mode's behaviour, unchanged.
+`ch project checkout [path] [--branch <name> | --goal <goal>]` stands up a plain worktree
+at `[path]` (default: `./<project>`; relative paths are taken against the caller's cwd,
+never the repo git runs in) — the discoverable name for `ch worktree add <branch> <path>`'s
+ad-hoc mode (below), for when the `--checkout` moment at `new`/`add`/`push` has passed.
+`--branch` (default: the default branch) and `--goal` are mutually exclusive. `--goal`
+checks out the goal's `{goal}/human` branch: when it doesn't exist yet it's materialised
+from `{goal}/agent` through `goal sync` (so the watermark is recorded and later syncs from
+that checkout append normally; refs on `goal sync: refs`); when it does, it's checked out
+as-is, never advanced — `ch goal sync` is how it catches up. Everything else (existing vs
+new branch, upstream wiring, refusing a path under `worktrees/`) is ad-hoc mode's
+behaviour, unchanged.
 
 `ch project add <url|path>` (run anywhere in the workspace) dispatches on its argument:
 - a git URL — bare-clones into `{project}/repo/` (no working tree there; all work happens in
