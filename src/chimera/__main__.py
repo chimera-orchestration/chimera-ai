@@ -1175,8 +1175,8 @@ def project_checkout(
 ) -> None:
     path = path.expanduser()
     p = _project(ctx, project)
-    branch = _project_checkout(p.repo, p.worktrees, path, branch, fetch=not offline)
-    typer.echo(f'Checked out {branch} at {path}')
+    branch, landed = _project_checkout(p.repo, p.worktrees, path, branch, fetch=not offline)
+    typer.echo(f'Checked out {branch} at {landed}')
 
 
 @project_app.command(

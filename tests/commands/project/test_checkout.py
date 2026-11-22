@@ -19,7 +19,7 @@ def _cli_project(tmpdir: TempDir, repo: Path, replace: Replacer) -> None:
 
 def test_checkout_defaults_to_the_default_branch(tmpdir: TempDir, bare_repo: Path) -> None:
     path = tmpdir / 'checkout'
-    compare(checkout(bare_repo, tmpdir / 'proj' / 'worktrees', path), expected='main')
+    compare(checkout(bare_repo, tmpdir / 'proj' / 'worktrees', path), expected=('main', path))
     compare(Git(path)('rev-parse', '--abbrev-ref', 'HEAD').strip(), expected='main')
 
 
@@ -27,7 +27,7 @@ def test_checkout_of_an_explicit_new_branch(tmpdir: TempDir, bare_repo: Path) ->
     path = tmpdir / 'checkout'
     compare(
         checkout(bare_repo, tmpdir / 'proj' / 'worktrees', path, branch='feature'),
-        expected='feature',
+        expected=('feature', path),
     )
     git = Git(path)
     compare(git('rev-parse', '--abbrev-ref', 'HEAD').strip(), expected='feature')
@@ -75,3 +75,33 @@ def test_project_checkout_cli_branch(
         ),
     )
     compare(Git(path)('rev-parse', '--abbrev-ref', 'HEAD').strip(), expected='feature')
+
+
+def test_checkout_resolves_a_relative_path_against_the_cwd(
+    tmpdir: TempDir, bare_repo: Path
+) -> None:
+    os.chdir(tmpdir.makedir('caller'))
+    checkout(bare_repo, tmpdir / 'proj' / 'worktrees', Path('dashcams'))
+    compare(
+        Git(tmpdir / 'caller' / 'dashcams')('rev-parse', '--abbrev-ref', 'HEAD').strip(),
+        expected='main',
+    )
+    assert not (bare_repo / 'dashcams').exists()
+
+
+def test_project_checkout_cli_relative_path_from_elsewhere(
+    tmpdir: TempDir, bare_repo: Path, replace: Replacer, command: Command
+) -> None:
+    _cli_project(tmpdir, bare_repo, replace)
+    os.chdir(tmpdir.makedir('caller'))
+    path = Path.cwd() / 'dashcams'
+    command.run('project', 'checkout', '-p', 'myproj', 'dashcams').check(
+        output=f'Checked out main at {path}',
+        logging=action_logs(
+            'project checkout',
+            'chimera.commands.project.checkout.checkout',
+            {'path': 'dashcams', 'branch': None, 'offline': False, 'project': 'myproj'},
+        ),
+    )
+    compare(Git(path)('rev-parse', '--abbrev-ref', 'HEAD').strip(), expected='main')
+    assert not (bare_repo / 'dashcams').exists()

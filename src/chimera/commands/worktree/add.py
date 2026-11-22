@@ -34,8 +34,9 @@ def add(
     worktree for each non-human actor under ``worktrees_root``, forcing ``--no-track`` —
     unchanged from before this became one of two modes.
 
-    Ad-hoc mode checks ``branch`` out (existing or new) as a plain worktree at ``path``, which
-    must sit outside ``worktrees_root`` — that tree is reserved for the ``<goal>@<actor>`` shape
+    Ad-hoc mode checks ``branch`` out (existing or new) as a plain worktree at ``path`` — a
+    relative one taken against the caller's cwd, and returned absolute — which must sit outside
+    ``worktrees_root`` — that tree is reserved for the ``<goal>@<actor>`` shape
     the rest of chimera (doctor's checks in particular) assumes.
     """
     if goal is not None:
@@ -46,6 +47,7 @@ def add(
         raise UserError('--actor requires --goal')
     if branch is None or path is None:
         raise UserError('<branch> and <path> are required unless --goal is given')
+    path = path.absolute()  # git runs in the repo, so a relative path would land there
     if path.resolve().is_relative_to(worktrees_root.resolve()):
         raise UserError(f'{path}: use --goal to create a worktree under {worktrees_root}')
     return [_checkout(repo, branch, path, frm, fetch)]
