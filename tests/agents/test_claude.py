@@ -264,7 +264,13 @@ _ENVELOPE = (
     ' "total_cost_usd": 0.014, "duration_ms": 1969}'
 )
 
-_READONLY = f'--allowedTools={",".join(READONLY_TOOLS)}'
+_READONLY = [
+    '--tools=Read,Grep,Glob,Bash',
+    f'--allowedTools={",".join(READONLY_TOOLS)}',
+    '--strict-mcp-config',
+    '--permission-mode=dontAsk',
+    '--setting-sources=user',
+]
 
 
 def _printed(replace: Replacer, stdout: str = _ENVELOPE) -> MockPopen:
@@ -287,7 +293,7 @@ class TestRun:
         root = Popen.all_calls[0]
         compare(
             root.args[0],
-            expected=['claude', '-p', '--output-format', 'json', _READONLY, 'report on X'],
+            expected=['claude', '-p', '--output-format', 'json', *_READONLY, 'report on X'],
         )
         compare(root.kwargs['cwd'], expected=worktree)
         full_logs.check(
@@ -321,8 +327,45 @@ class TestRun:
                 '--tools=',
                 '--strict-mcp-config',
                 '--permission-mode=dontAsk',
+                '--setting-sources=user',
                 'p',
             ],
+        )
+
+    @pytest.mark.parametrize(
+        'extra',
+        [
+            ['--permission-mode=bypassPermissions'],
+            ['--permission-mode', 'bypassPermissions'],
+            ['--tools=Write'],
+            ['--allowedTools=Write'],
+            ['--mcp-config', 'servers.json'],
+            ['--settings={}'],
+            ['--dangerously-skip-permissions'],
+        ],
+    )
+    @pytest.mark.parametrize('tools', [Tools.READONLY, Tools.NONE])
+    def test_passthrough_cannot_reopen_a_wall(
+        self, tmpdir: TempDir, replace: Replacer, tools: Tools, extra: list[str]
+    ) -> None:
+        Popen = _printed(replace)
+        option = extra[0].partition('=')[0]
+        with ShouldRaise(
+            UserError(f'{option}: not available on a {tools} run, which walls its tools')
+        ):
+            Claude().run(tmpdir.makedir('wt'), 'n', 'p', extra, tools=tools)
+        compare(Popen.all_calls, expected=[])
+
+    def test_an_unwalled_run_takes_any_passthrough(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        Popen = _printed(replace)
+        Claude().run(
+            tmpdir.makedir('wt'), 'n', 'p', ['--permission-mode=plan'], tools=Tools.DEFAULT
+        )
+        compare(
+            Popen.all_calls[0].args[0],
+            expected=['claude', '-p', '--output-format', 'json', '--permission-mode=plan', 'p'],
         )
 
     def test_input_is_fed_on_stdin(self, tmpdir: TempDir, replace: Replacer) -> None:
@@ -353,7 +396,7 @@ class TestRun:
                 'opus',
                 '--append-system-prompt-file',
                 str(ctx),
-                _READONLY,
+                *_READONLY,
                 'p',
             ],
         )
@@ -363,7 +406,7 @@ class TestRun:
         Claude().run(tmpdir.makedir('wt'), 'n', 'p', ['--model=sonnet'], model='opus')
         compare(
             Popen.all_calls[0].args[0],
-            expected=['claude', '-p', '--output-format', 'json', _READONLY, '--model=sonnet', 'p'],
+            expected=['claude', '-p', '--output-format', 'json', *_READONLY, '--model=sonnet', 'p'],
         )
 
     def test_timeout_is_passed_and_raises_through(self, tmpdir: TempDir, replace: Replacer) -> None:
@@ -600,7 +643,7 @@ class TestStop:
 def test_print_args_defaults() -> None:
     compare(
         _print_args((), None, None, Tools.READONLY),
-        expected=['-p', '--output-format', 'json', _READONLY],
+        expected=['-p', '--output-format', 'json', *_READONLY],
     )
 
 

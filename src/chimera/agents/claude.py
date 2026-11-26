@@ -71,12 +71,11 @@ ALLOW_BYPASS = '--allow-dangerously-skip-permissions'
 _BYPASS_FLAGS = frozenset({ALLOW_BYPASS, '--dangerously-skip-permissions'})
 
 # Agent.run's READONLY capability in claude's own permission grammar: file inspection
-# plus git archaeology, nothing else — the wall blocks Write/Edit and general Bash outright.
-# Not watertight, though: claude's Bash allowlist is prefix-matching, so these curated git
+# plus git archaeology, nothing else (see _tool_args for how the wall is held). Not
+# watertight, though: claude's Bash allowlist is prefix-matching, so these curated git
 # commands admit git's own flags, including ones that write (e.g. `git log --output=<path>`)
 # — an accepted, bounded residual; the ephemeral worktree, the sweep and the caller's own
-# audit of the report are the containment. Deliberately conservative otherwise: a tool not
-# listed is simply unavailable to the run.
+# audit of the report are the containment.
 READONLY_TOOLS = (
     'Read',
     'Grep',
@@ -211,6 +210,7 @@ class Claude(Agent):
         ``timeout`` raises :class:`RunError`, after an ``agent: run failed`` WARNING —
         whether a failure needs attention is the caller's call, not the adapter's.
         """
+        _refuse_reopening(tools, extra)
         argv = ['claude', *_print_args(extra, model, context, tools), *extra, prompt]
         failed = logger.bind(run=name, cwd=str(cwd))
         try:
@@ -590,22 +590,62 @@ def _print_args(
     return ['-p', '--output-format', 'json', *_lead_args(extra, model, context), *_tool_args(tools)]
 
 
+_WALLED = ('--strict-mcp-config', '--permission-mode=dontAsk', '--setting-sources=user')
+
+# passthrough spellings that would reopen a walled run: claude takes the last value given
+_WALL_OPTIONS = (
+    '--tools',
+    '--allowedTools',
+    '--allowed-tools',
+    '--disallowedTools',
+    '--disallowed-tools',
+    '--permission-mode',
+    '--mcp-config',
+    '--strict-mcp-config',
+    '--setting-sources',
+    '--settings',
+    *_BYPASS_FLAGS,
+)
+
+
+def _refuse_reopening(tools: Tools, extra: Sequence[str]) -> None:
+    """
+    Refuse passthrough that would reopen ``tools``' wall: later options win in claude's
+    parser, so ``-- --permission-mode=bypassPermissions`` would quietly undo it.
+    """
+    if tools is Tools.DEFAULT:
+        return
+    for arg in extra:
+        if (option := arg.partition('=')[0]) in _WALL_OPTIONS:
+            raise UserError(f'{option}: not available on a {tools} run, which walls its tools')
+
+
 def _tool_args(tools: Tools) -> list[str]:
     """
-    :class:`~chimera.agents.Tools` in claude's grammar: no tools at all, an
-    ``--allowedTools=`` wall of :data:`READONLY_TOOLS`, or nothing (claude's default).
+    :class:`~chimera.agents.Tools` in claude's grammar: no tools at all, the
+    :data:`READONLY_TOOLS` wall, or nothing (claude's default).
 
-    ``--tools=`` empties only the *built-in* set, so no-tools also drops every MCP server
-    (``--strict-mcp-config`` with no ``--mcp-config``) and pins ``dontAsk``, so nothing the
-    user's settings would auto-approve (an ``auto`` default mode) slips through. Always
+    ``--tools`` names the *built-in* set (empty: none) and ``--allowedTools`` only
+    auto-approves, so neither is a wall alone: both walls also drop every MCP server
+    (``--strict-mcp-config`` with no ``--mcp-config``), pin ``dontAsk`` — which denies
+    whatever isn't pre-approved, so an ``auto`` default mode approves nothing — and load
+    only *user* settings, so the repo a run lands in can't pre-approve itself (a checked-in
+    ``Bash(*)``). The user's own allow rules still count: one admitting general Bash (e.g.
+    ``Bash(git :*)``, which admits ``git push``) passes a read-only run too — a residual
+    only the user can close. A walled run refuses ``extra`` naming any of
+    :data:`_WALL_OPTIONS` (see :func:`_refuse_reopening`). Always
     the single-token ``=`` form — claude parses these options as variadic, and the
     two-token spelling would swallow the trailing prompt positional (all verified against
     the live CLI, including the run still reading stdin).
     """
     match tools:
         case Tools.NONE:
-            return ['--tools=', '--strict-mcp-config', '--permission-mode=dontAsk']
+            return ['--tools=', *_WALLED]
         case Tools.READONLY:
-            return [f'--allowedTools={",".join(READONLY_TOOLS)}']
+            return [
+                '--tools=Read,Grep,Glob,Bash',
+                f'--allowedTools={",".join(READONLY_TOOLS)}',
+                *_WALLED,
+            ]
         case Tools.DEFAULT:
             return []
