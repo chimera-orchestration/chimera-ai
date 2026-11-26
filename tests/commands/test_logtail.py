@@ -5,6 +5,7 @@ from pathlib import Path
 
 from testfixtures import Replacer, ShouldRaise, TempDir, compare
 from testfixtures.mock import Mock
+from testfixtures.popen import MockPopen, Passthrough, Raises
 
 from chimera.commands.logtail import (
     FORMAT,
@@ -86,11 +87,11 @@ class TestPipeline:
         compare(pipeline(['echo', 'x'], ['sh', '-c', 'exit 3']), expected=3)
 
     def test_ctrl_c_is_a_clean_exit(self, replace: Replacer) -> None:
-        def interrupted(cmd, **kw):
-            raise KeyboardInterrupt()
-
-        replace.in_module(subprocess.run, interrupted)
-        # the producer would run for a minute — the finally must reap it or this hangs
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_command('cat', raises=Raises(communicate=KeyboardInterrupt()))
+        # the producer is real and would run for a minute — the finally must reap it or this hangs
+        Popen.set_default(behaviour=Passthrough())
         compare(pipeline(['sleep', '60'], ['cat']), expected=0)
 
 

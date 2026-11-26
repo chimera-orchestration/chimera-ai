@@ -8,7 +8,7 @@ from uuid import UUID
 
 import pytest
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
-from testfixtures.popen import MockPopen
+from testfixtures.popen import MockPopen, Raises
 
 from chimera import agents
 from chimera.agents import Agent, AgentSession, RunError, Tools
@@ -410,19 +410,13 @@ class TestRun:
         )
 
     def test_timeout_is_passed_and_raises_through(self, tmpdir: TempDir, replace: Replacer) -> None:
-        # TimeoutExpired can only be raised from Popen.communicate(), a point MockPopen's
-        # behaviour hook (resolved once, at construction) can't reach — a real subprocess.run
-        # stub is the only way to simulate it.
-        captured: dict[str, object] = {}
-
-        def fake_run(cmd: list[str], *, timeout: float | None = None, **kw: object):
-            captured['timeout'] = timeout
-            raise subprocess.TimeoutExpired(cmd, timeout or 0)
-
-        replace.in_module(subprocess.run, fake_run)
+        expired = subprocess.TimeoutExpired(['claude'], 5)
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(raises=Raises(communicate=expired))
         with ShouldRaise(RunError('claude did not finish within 5s')):
             Claude().run(tmpdir.makedir('wt'), 'n', 'p', timeout=5)
-        compare(captured['timeout'], expected=5)
+        assert Popen.all_calls[0].communicate('', timeout=5) in Popen.all_calls
 
     def test_nonzero_exit_logs_stderr_then_raises(
         self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
