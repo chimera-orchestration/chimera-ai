@@ -166,7 +166,7 @@ class ProgramPopen(MockPopen):
             self.set_command(args, behaviour=lambda command, stdin: program(argv, **kw))
         return super().__call__(args, *popenargs, **kw)
 
-    def calls_of(self, *programs: str) -> list[Any]:
+    def started(self, *programs: str) -> list[Any]:
         """
         The ``call.Popen(...)`` that started each run of ``programs``, oldest first.
         """
@@ -178,7 +178,7 @@ class ProgramPopen(MockPopen):
         """
         The argv of every run of ``programs``, oldest first.
         """
-        return [list(made.args[0]) for made in self.calls_of(*programs)]
+        return [list(made.args[0]) for made in self.started(*programs)]
 
 
 def mock_programs(replace: Replacer, **programs: Program) -> ProgramPopen:

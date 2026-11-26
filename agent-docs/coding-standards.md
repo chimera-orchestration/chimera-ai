@@ -2,6 +2,9 @@
 - name base classes plainly (`Service`, not `ServiceBase`); give discriminated union type aliases a qualified name (`AnyService`, `AnyServiceConfig`)
 - read pyproject.toml to see what libraries are installed, aggressively use them rather than writing code from scratch
 - type annotate everything
+- never name a function or method `of`, or end its name in `_of` (`calls_of`, `owner_of`): it
+  says nothing about what comes back. Name the result or the act — `started`, `owner`,
+  `from_address`.
 - inline trivial single-use locals: don't bind a name only to use it once on the next line —
   `replace.in_environ('X', str(tmpdir.makedir('d')))`, not a throwaway `d = tmpdir.makedir('d')`.
   Keep a name only when it's used more than once, or when it documents a genuinely non-obvious
