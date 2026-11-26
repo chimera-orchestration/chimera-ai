@@ -1,14 +1,12 @@
-import subprocess
 from functools import partial
-from collections.abc import Sequence
 from pathlib import Path
-from subprocess import CompletedProcess
 from typing import Any
 
 from giterator import GitError
 from giterator.testing import Repo
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare, like
 from testfixtures.loguru import LoguruSource
+from testfixtures.popen import PopenBehaviour
 
 from chimera.commands.goal.pr import PrResult, _head, pr
 from chimera.commands.worktree.add import add
@@ -17,7 +15,15 @@ from chimera.dry import Dry
 from chimera.git import Git
 from chimera.agents import RunError, Tools
 from chimera.agents.registry import resolve_spec
-from tests.cli import Command, HeadlessRun, action_logs, capture_runs, register_other_harness
+from tests.cli import (
+    Command,
+    HeadlessRun,
+    ProgramPopen,
+    action_logs,
+    capture_runs,
+    mock_programs,
+    register_other_harness,
+)
 
 PR_URL = 'https://github.com/o/r/pull/7'
 
@@ -40,35 +46,29 @@ def _published(tmpdir: TempDir, git_repo: Repo) -> Path:
     return origin
 
 
-_real_run = subprocess.run
-
-
-def _outside(replace: Replacer, open_prs: str = '[]') -> list[tuple[list[str], str | None]]:
+def _outside(replace: Replacer, open_prs: str = '[]') -> ProgramPopen:
     """
-    Stub gh, recording every call.
+    Simulate gh, while git itself — which giterator also runs as a subprocess — goes
+    through for real.
 
-    Anything else (git runs through :data:`subprocess.run` too, via giterator) is
-    delegated to the real thing. The description model is stubbed separately, with
-    :func:`tests.cli.capture_runs`, by the tests that get as far as composing.
+    The description model is stubbed separately, with :func:`tests.cli.capture_runs`, by
+    the tests that get as far as composing.
     """
-    calls: list[tuple[list[str], str | None]] = []
 
-    def run(args: Sequence[str], *rest: Any, **kw: Any) -> CompletedProcess[Any]:
-        cmd = list(args)
-        if cmd[0] != 'gh':
-            return _real_run(args, *rest, **kw)
-        fed = kw.get('input')
-        calls.append((cmd, fed if isinstance(fed, str) else None))
-        if cmd[:3] == ['gh', 'pr', 'list']:
-            return CompletedProcess(cmd, 0, stdout=open_prs, stderr='')
-        return CompletedProcess(cmd, 0, stdout=f'{PR_URL}\n', stderr='')
+    def gh(argv: list[str], **kw: Any) -> PopenBehaviour:
+        if argv[:3] == ['gh', 'pr', 'list']:
+            return PopenBehaviour(stdout=open_prs.encode())
+        return PopenBehaviour(stdout=f'{PR_URL}\n'.encode())
 
-    replace.in_module(subprocess.run, run)
-    return calls
+    return mock_programs(replace, gh=gh)
 
 
-def _created_with(calls: list[tuple[list[str], str | None]]) -> list[str] | None:
-    return next((args for args, _ in calls if args[:3] == ['gh', 'pr', 'create']), None)
+def _created_with(popen: ProgramPopen) -> list[str] | None:
+    return next((args for args in popen.ran('gh') if args[:3] == ['gh', 'pr', 'create']), None)
+
+
+def _listed_with(popen: ProgramPopen) -> list[str]:
+    return next(args for args in popen.ran('gh') if args[:3] == ['gh', 'pr', 'list'])
 
 
 def _pr(tmpdir: TempDir, repo_path: Path, goal: str = 'g', **kw: Any) -> PrResult:
@@ -93,7 +93,7 @@ def test_single_commit_titles_and_bodies_from_its_message(
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content(
         'work', message='Do the thing\n\nBecause reasons.'
     )
-    calls = _outside(replace)
+    popen = _outside(replace)
     runs = capture_runs(replace)
     result = _pr(tmpdir, git_repo.path)
     compare(
@@ -113,7 +113,7 @@ def test_single_commit_titles_and_bodies_from_its_message(
     )
     compare(_full(origin, 'g'), expected=_full(git_repo.path, 'g/agent'))
     compare(runs, expected=[])  # nothing to compress
-    created = _created_with(calls)
+    created = _created_with(popen)
     assert created is not None
     assert '--title' in created and created[created.index('--title') + 1] == 'Do the thing'
     assert created[created.index('--body') + 1] == 'Because reasons.'
@@ -127,7 +127,7 @@ def test_multi_commit_description_is_written_by_the_model(
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one', message='First why\n\nDetail one.')
     agent.commit_content('two', message='Second why')
-    calls = _outside(replace)
+    popen = _outside(replace)
     runs = capture_runs(replace, 'Compressed why\n\nBecause of BCK-1234.\n')
     result = _pr(tmpdir, git_repo.path)
     compare(result.title, expected='Compressed why')
@@ -143,7 +143,7 @@ def test_multi_commit_description_is_written_by_the_model(
     assert 'First why' in fed and 'Detail one.' in fed and 'Second why' in fed
     assert 'succinct summary of WHY' in fed
     assert '`g` of proj, targeting `main`' in fed
-    created = _created_with(calls)
+    created = _created_with(popen)
     assert created is not None
     compare(created[created.index('--title') + 1], expected='Compressed why')
     compare(created[created.index('--body') + 1], expected='Because of BCK-1234.')
@@ -248,11 +248,11 @@ def test_existing_pr_is_reported_not_duplicated(
 ) -> None:
     origin = _published(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(replace, open_prs='[{"url": "https://github.com/o/r/pull/3"}]')
+    popen = _outside(replace, open_prs='[{"url": "https://github.com/o/r/pull/3"}]')
     result = _pr(tmpdir, git_repo.path)
     compare(result.url, expected='https://github.com/o/r/pull/3')
     assert not result.created
-    assert _created_with(calls) is None
+    assert _created_with(popen) is None
     compare(_full(origin, 'g'), expected=_full(git_repo.path, 'g/agent'))  # push still updates
 
 
@@ -276,13 +276,13 @@ def test_dry_previews_exactly_what_the_real_run_ships(
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one')
     agent.commit_content('two')
-    calls = _outside(replace)
+    popen = _outside(replace)
     runs = capture_runs(replace, 'Compressed why\n\nBecause.\n')
     previewed = _pr(tmpdir, git_repo.path, dry=Dry(True))
     result = _pr(tmpdir, git_repo.path)
     compare(len(runs), expected=1)  # the real run reused the preview's composition
     compare((result.title, result.body), expected=(previewed.title, previewed.body))
-    created = _created_with(calls)
+    created = _created_with(popen)
     assert created is not None
     compare(created[created.index('--title') + 1], expected=previewed.title)
 
@@ -309,7 +309,7 @@ def test_dry_resolves_everything_but_pushes_and_opens_nothing(
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content(
         'work', message='Do the thing\n\nBecause reasons.'
     )
-    calls = _outside(replace)
+    popen = _outside(replace)
     result = _pr(tmpdir, git_repo.path, dry=Dry(True))
     compare(
         result,
@@ -327,15 +327,15 @@ def test_dry_resolves_everything_but_pushes_and_opens_nothing(
         ),
     )
     assert not Git(origin).ref_exists('g')
-    assert _created_with(calls) is None
+    assert _created_with(popen) is None
 
 
 def test_draft_rides_the_create(tmpdir: TempDir, git_repo: Repo, replace: Replacer) -> None:
     _published(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(replace)
+    popen = _outside(replace)
     _pr(tmpdir, git_repo.path, draft=True)
-    created = _created_with(calls)
+    created = _created_with(popen)
     assert created is not None and '--draft' in created
 
 
@@ -346,10 +346,10 @@ def test_into_proposes_against_the_named_base(
     Git(git_repo.path)('branch', 'release', 'main')
     git_repo('push', '-q', 'origin', 'release')  # the PR targets origin's branch
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(replace)
+    popen = _outside(replace)
     result = _pr(tmpdir, git_repo.path, into='release')
     compare(result.base, expected='release')
-    created = _created_with(calls)
+    created = _created_with(popen)
     assert created is not None and created[created.index('--base') + 1] == 'release'
 
 
@@ -441,14 +441,7 @@ def test_refuses_diverged_actors_without_advertising_force(
 def test_gh_list_failure_surfaces(tmpdir: TempDir, git_repo: Repo, replace: Replacer) -> None:
     _published(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-
-    def run(args: Sequence[str], *rest: Any, **kw: Any) -> CompletedProcess[Any]:
-        cmd = list(args)
-        if cmd[0] != 'gh':
-            return _real_run(args, *rest, **kw)
-        return CompletedProcess(cmd, 1, stdout='', stderr='boom')
-
-    replace.in_module(subprocess.run, run)
+    mock_programs(replace, gh=lambda argv, **kw: PopenBehaviour(stderr=b'boom', returncode=1))
     with ShouldRaise(UserError('gh pr list failed: boom')):
         _pr(tmpdir, git_repo.path)
 
@@ -457,15 +450,12 @@ def test_gh_create_failure_surfaces(tmpdir: TempDir, git_repo: Repo, replace: Re
     _published(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
 
-    def run(args: Sequence[str], *rest: Any, **kw: Any) -> CompletedProcess[Any]:
-        cmd = list(args)
-        if cmd[0] != 'gh':
-            return _real_run(args, *rest, **kw)
-        if cmd[:3] == ['gh', 'pr', 'list']:
-            return CompletedProcess(cmd, 0, stdout='[]', stderr='')
-        return CompletedProcess(cmd, 1, stdout='', stderr='boom')
+    def gh(argv: list[str], **kw: Any) -> PopenBehaviour:
+        if argv[:3] == ['gh', 'pr', 'list']:
+            return PopenBehaviour(stdout=b'[]')
+        return PopenBehaviour(stderr=b'boom', returncode=1)
 
-    replace.in_module(subprocess.run, run)
+    mock_programs(replace, gh=gh)
     with ShouldRaise(UserError('gh pr create failed: boom')):
         _pr(tmpdir, git_repo.path)
 
@@ -692,7 +682,7 @@ def test_to_pushes_to_the_named_remote_and_opens_a_cross_repo_pr(
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content(
         'work', message='Do the thing\n\nBecause reasons.'
     )
-    calls = _outside(replace)
+    popen = _outside(replace)
     result = _pr(tmpdir, git_repo.path, to='fork')
     compare(
         result,
@@ -711,7 +701,7 @@ def test_to_pushes_to_the_named_remote_and_opens_a_cross_repo_pr(
     )
     compare(_full(fork, 'g'), expected=_full(git_repo.path, 'g/agent'))
     assert not Git(origin).ref_exists('refs/heads/g')  # origin never sees the branch
-    created = _created_with(calls)
+    created = _created_with(popen)
     assert created is not None
     compare(created[created.index('--head') + 1], expected='me:g')
     compare(created[created.index('--base') + 1], expected='main')
@@ -723,7 +713,7 @@ def test_to_existing_pr_check_matches_only_the_forks(
     _published(tmpdir, git_repo)
     fork = _fork(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(
+    popen = _outside(
         replace,
         open_prs='[{"url": "https://github.com/o/r/pull/3", '
         '"headRepositoryOwner": {"login": "other"}}, '
@@ -732,8 +722,8 @@ def test_to_existing_pr_check_matches_only_the_forks(
     result = _pr(tmpdir, git_repo.path, to='fork')
     compare(result.url, expected='https://github.com/o/r/pull/4')
     assert not result.created
-    assert _created_with(calls) is None
-    listed = next(args for args, _ in calls if args[:3] == ['gh', 'pr', 'list'])
+    assert _created_with(popen) is None
+    listed = _listed_with(popen)
     compare(listed[listed.index('--head') + 1], expected='g')  # the bare branch, never owner:g
     compare(listed[listed.index('--json') + 1], expected='url,headRepositoryOwner')
     compare(_full(fork, 'g'), expected=_full(git_repo.path, 'g/agent'))  # push still updates
@@ -745,14 +735,14 @@ def test_to_anothers_pr_on_the_same_branch_name_does_not_shadow(
     _published(tmpdir, git_repo)
     _fork(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(
+    popen = _outside(
         replace,
         open_prs='[{"url": "https://github.com/o/r/pull/3", '
         '"headRepositoryOwner": {"login": "other"}}]',
     )
     result = _pr(tmpdir, git_repo.path, to='fork')
     assert result.created
-    assert _created_with(calls) is not None
+    assert _created_with(popen) is not None
 
 
 def test_to_refuses_an_unknown_remote(tmpdir: TempDir, git_repo: Repo, replace: Replacer) -> None:
@@ -997,10 +987,10 @@ def test_a_github_origin_pins_ghs_base_repo(
     git('remote', 'set-url', '--push', 'origin', str(origin))
     _fork(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(replace)
+    popen = _outside(replace)
     _pr(tmpdir, git_repo.path, to='fork', fetch=False)  # offline: the fetch URL is fake
-    listed = next(args for args, _ in calls if args[:3] == ['gh', 'pr', 'list'])
-    created = _created_with(calls)
+    listed = _listed_with(popen)
+    created = _created_with(popen)
     assert created is not None
     for args in (listed, created):
         compare(args[args.index('--repo') + 1], expected='github.com/o/r')
@@ -1011,9 +1001,9 @@ def test_a_local_origin_leaves_gh_to_infer_the_repo(
 ) -> None:
     _published(tmpdir, git_repo)
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(replace)
+    popen = _outside(replace)
     _pr(tmpdir, git_repo.path)
-    assert all('--repo' not in args for args, _ in calls if args[0] == 'gh')
+    assert all('--repo' not in args for args in popen.ran('gh'))
 
 
 def test_a_stale_merged_actor_branch_on_the_target_is_cleared(
@@ -1110,14 +1100,14 @@ def test_a_strangers_fork_pr_does_not_shadow_the_origin_push(
     git('remote', 'set-url', 'origin', 'https://github.com/O/R.git')
     git('remote', 'set-url', '--push', 'origin', str(origin))
     Repo(tmpdir / 'worktrees' / 'g@agent').commit_content('work')
-    calls = _outside(
+    popen = _outside(
         replace,
         open_prs='[{"url": "https://github.com/o/r/pull/3", "headRepositoryOwner": null}, '
         '{"url": "https://github.com/o/r/pull/5", "headRepositoryOwner": {"login": "other"}}]',
     )
     result = _pr(tmpdir, git_repo.path, fetch=False)  # offline: the fetch URL is fake
     assert result.created  # neither the deleted-fork PR nor the stranger's is ours
-    assert _created_with(calls) is not None
+    assert _created_with(popen) is not None
 
 
 def test_goal_pr_cli_reports_the_stale_clear(

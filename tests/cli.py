@@ -17,7 +17,7 @@ import os
 import re
 from operator import getitem
 import subprocess
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +31,7 @@ from testfixtures.comparing import compare
 from testfixtures.loguru import LoguruSource
 from testfixtures.mock import Mock, call
 from testfixtures.outputcapture import OutputCapture
+from testfixtures.popen import MockPopen, MockPopenInstance, Passthrough, PopenBehaviour
 from typer._click.core import Command as ClickCommand
 from typer.core import TyperGroup
 
@@ -138,24 +139,73 @@ def leaves(command: ClickCommand, path: str = '') -> Iterator[tuple[str, ClickCo
         yield path.strip(), command
 
 
+#: Decides how one call of a simulated program behaves, from its argv and the keywords
+#: ``Popen`` was given. Raising here is raising from ``Popen(...)`` — a missing binary.
+Program: TypeAlias = Callable[..., PopenBehaviour]
+
+
+class ProgramPopen(MockPopen):
+    """
+    A :class:`MockPopen` that simulates whole programs and runs every other command for real.
+
+    ``set_command`` matches one exact command line, which a test seldom knows when the argv
+    carries a rendered prompt or a tempdir. Here each keyword names a program (``argv[0]``)
+    and the :data:`Program` answering for it; anything else — git, chiefly — is passed
+    through, and all of it lands in ``all_calls``.
+    """
+
+    def __init__(self, **programs: Program) -> None:
+        super().__init__()
+        self.programs = programs
+        self.set_default(behaviour=Passthrough())
+
+    def __call__(self, args: Any, *popenargs: Any, **kw: Any) -> MockPopenInstance:
+        program = self.programs.get(str(args[0])) if isinstance(args, list | tuple) else None
+        if program is not None:
+            argv = list(args)
+            self.set_command(args, behaviour=lambda command, stdin: program(argv, **kw))
+        return super().__call__(args, *popenargs, **kw)
+
+    def calls_of(self, *programs: str) -> list[Any]:
+        """
+        The ``call.Popen(...)`` that started each run of ``programs``, oldest first.
+        """
+        return [
+            made for made in self.all_calls if made[0] == 'Popen' and made.args[0][0] in programs
+        ]
+
+    def ran(self, *programs: str) -> list[list[str]]:
+        """
+        The argv of every run of ``programs``, oldest first.
+        """
+        return [list(made.args[0]) for made in self.calls_of(*programs)]
+
+
+def mock_programs(replace: Replacer, **programs: Program) -> ProgramPopen:
+    """
+    Stand a :class:`ProgramPopen` in for :class:`subprocess.Popen` — the chokepoint under
+    ``subprocess.run`` and ``check_output`` alike.
+    """
+    Popen = ProgramPopen(**programs)
+    replace.in_module(subprocess.Popen, Popen)
+    return Popen
+
+
 def capture_launches(replace: Replacer) -> list[object]:
     """Record every ``claude`` launch as ``(argv, cwd)``, letting other commands run.
 
     Launches go through :class:`subprocess.Popen` (see ``Claude._launch``), which git
-    also uses, so only argv starting ``claude`` is intercepted — anything else runs for
+    also uses, so only argv starting ``claude`` is simulated — anything else runs for
     real. The stand-in answers the two things a launch asks of the process: a pid (our
     own, so its creation time reads back) and a zero exit.
     """
     calls: list[object] = []
-    real_popen = subprocess.Popen
 
-    def fake_popen(cmd: Any, *args: Any, cwd: Any = None, **kw: Any) -> Any:
-        if cmd and cmd[0] == 'claude':
-            calls.append((list(cmd), cwd))
-            return _LaunchedProcess()
-        return real_popen(cmd, *args, cwd=cwd, **kw)
+    def claude(argv: list[str], cwd: Any = None, **kw: Any) -> PopenBehaviour:
+        calls.append((argv, cwd))
+        return PopenBehaviour(pid=os.getpid())
 
-    replace.in_module(subprocess.Popen, fake_popen)
+    mock_programs(replace, claude=claude)
     return calls
 
 
@@ -231,16 +281,6 @@ def register_other_harness(replace: Replacer) -> None:
         replacement=OtherHarness(),
         strict=False,
     )
-
-
-class _LaunchedProcess:
-    """The minimal process :func:`capture_launches` hands back: a pid and a clean exit."""
-
-    def __init__(self) -> None:
-        self.pid = os.getpid()
-
-    def wait(self) -> int:
-        return 0
 
 
 class _AnySessionId:
