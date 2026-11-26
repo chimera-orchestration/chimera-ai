@@ -27,7 +27,7 @@ dev = [
   "ruff>=0.15.20",
   "pytest>=9.1.1",
   "pytest-cov>=7.1.0",
-  "testfixtures>=12.3.0",
+  "testfixtures>=12.5.0",
   "sybil>=10.1.0",
 ]
 docs = ["sphinx>=9.1.0", "furo>=2025.12.19"]
@@ -39,8 +39,8 @@ exclude-newer = "1 week"
 # global window ages past each release date on its own. Full UTC timestamps, never bare
 # dates — a bare date resolves in the local timezone, so the lock disagrees with CI.
 # giterator: remove ~2026-07-17 (1.1.0 published 2026-07-10)
-# testfixtures: remove ~2026-07-15 (12.3.0 published 2026-07-08)
-exclude-newer-package = { giterator = "2026-07-12T00:00:00Z", testfixtures = "2026-07-12T00:00:00Z" }
+# testfixtures: remove ~2026-12-02 (12.5.0 published 2026-11-25)
+exclude-newer-package = { giterator = "2026-07-12T00:00:00Z", testfixtures = "2026-11-26T00:00:00Z" }
 
 [build-system]
 requires = ["hatchling"]

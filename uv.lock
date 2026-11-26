@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 
 [options]
@@ -8,7 +8,7 @@ exclude-newer-span = "P1W"
 
 [options.exclude-newer-package]
 giterator = "2026-07-12T00:00:00Z"
-testfixtures = "2026-07-12T00:00:00Z"
+testfixtures = "2026-11-26T00:00:00Z"
 
 [[package]]
 name = "accessible-pygments"
@@ -164,7 +164,7 @@ dev = [
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "ruff", specifier = ">=0.15.20" },
     { name = "sybil", specifier = ">=10.1.0" },
-    { name = "testfixtures", specifier = ">=12.3.0" },
+    { name = "testfixtures", specifier = ">=12.5.0" },
     { name = "ty", specifier = ">=0.0.55" },
 ]
 docs = [
@@ -712,11 +712,11 @@ wheels = [
 
 [[package]]
 name = "testfixtures"
-version = "12.3.0"
+version = "12.5.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/11/4d/b1c5fae372cd46b7bc1ec1dbca6efecaef8fe1e4edad203cc6e36cd5eafd/testfixtures-12.3.0.tar.gz", hash = "sha256:d807ceb9bdd6ea7cc0663370dd5568339056b35dc15c26effd1ae267e323acf1", size = 201458, upload-time = "2026-07-08T21:32:04.42Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d2/58/af086aaa91a74a79005b01f4f5edeff158f5a1211cd21de5dd4b13d12401/testfixtures-12.5.0.tar.gz", hash = "sha256:021b3caf2b5c805edf361c7b25752f1221ac4273c8970aff6e379f8971029fe1", size = 208576, upload-time = "2026-11-25T10:48:36.788Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1c/7c/cf6a4bd936b0d8377992a07fe94ae9f6844e728fcfaa006b7ff9e059a038/testfixtures-12.3.0-py3-none-any.whl", hash = "sha256:da013e07f1e850b4d92ea6045c4a71f49d6ddcaab11c8b29f65ea38ff678aee8", size = 69493, upload-time = "2026-07-08T21:32:03.252Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/a2/0c30419fc19e2acd48dced0424c54429dc2a9ed5baf14957a56a64107417/testfixtures-12.5.0-py3-none-any.whl", hash = "sha256:76a4f6f7bf6f3cc31d75a0a217ded4d38ceedbf30ada9302af8f647435a6cc83", size = 71237, upload-time = "2026-11-25T10:48:35.57Z" },
 ]
 
 [[package]]
