@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 from typing import Any
 import subprocess
 from pathlib import Path
-from typing import NoReturn
 
 import yaml
 from giterator.testing import Repo
@@ -12,7 +11,7 @@ from testfixtures.loguru import LoguruSource
 from testfixtures.popen import MockPopen, shell_join
 
 from chimera.commands.doctor import checks as doctor_checks
-from chimera.agents import AgentSession
+from chimera.agents import AgentSession, RunError, Tools
 from chimera.agents.claude import Claude
 from chimera.archive import (
     ACTIVE,
@@ -52,6 +51,7 @@ from chimera.commands.doctor.checks import (
 from chimera.commands.doctor.core import Check, Exclusions, Finding
 from chimera.commands.hook import install as hook_install
 from chimera.commands.init import TEMPLATE
+from tests.cli import HeadlessRun, capture_runs, register_other_harness
 from tests.test_archive import legacy_archive, legacy_row, orphan_events
 from chimera.worktrees import is_dirty, registered_worktrees
 
@@ -2073,7 +2073,7 @@ class TestWorkspaceClean:
         repo = _git_ws(tmpdir)
         ws = repo.path
         (ws / 'knowledge.md').write_text('a jotting')  # untracked content makes the ws dirty
-        replace.in_module(doctor_checks.commit_message, lambda diff: 'Add a knowledge note')
+        replace.in_module(doctor_checks.commit_message, lambda ws, diff: 'Add a knowledge note')
         head = repo('rev-parse', '--abbrev-ref', 'HEAD').strip()
         before = repo.rev_parse(head, short=False)
         with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
@@ -2102,12 +2102,10 @@ class TestWorkspaceClean:
             )
         )
 
-    def test_fix_falls_back_to_the_real_model_when_unmocked(
-        self, tmpdir: TempDir, replace: Replacer
-    ) -> None:
+    def test_fix_falls_back_when_no_model_answers(self, tmpdir: TempDir, replace: Replacer) -> None:
         repo = _git_ws(tmpdir)
         (repo.path / 'knowledge.md').write_text('a jotting')
-        replace.in_module(subprocess.run, _no_claude)  # claude absent → generic subject
+        capture_runs(replace, RunError('no claude'))
         compare(
             _run(WorkspaceCommitCheck(), repo.path, fix=True),
             expected=[
@@ -2121,50 +2119,65 @@ class TestWorkspaceClean:
         )
 
 
-def _no_claude(cmd, **kw):
-    """A subprocess.run stub that errors on claude but runs every other command for real."""
-    if cmd[0] == 'claude':
-        raise FileNotFoundError('claude')
-    return _real_run(cmd, **kw)
-
-
-_real_run = subprocess.run
-
-
-def _commit_cmd() -> str:
-    return shell_join(['claude', '-p', doctor_checks._COMMIT_PROMPT, '--model', 'haiku'])
-
-
-def _missing_claude(command: str, stdin: object) -> NoReturn:
-    raise FileNotFoundError('claude')
-
-
 class TestCommitMessage:
-    def test_uses_the_models_reply(self, replace: Replacer) -> None:
-        Popen = MockPopen()
-        replace.in_module(subprocess.Popen, Popen)
-        Popen.set_command(_commit_cmd(), stdout=b'Tidy the notes\n')
-        compare(commit_message('a staged diff'), expected='Tidy the notes')
-        root_call = Popen.all_calls[0]
-        assert root_call.communicate('a staged diff', timeout=None) in Popen.all_calls
+    def test_asks_the_small_model_with_no_tools(self, tmpdir: TempDir, replace: Replacer) -> None:
+        ws = _ws(tmpdir)
+        runs = capture_runs(replace, 'Tidy the notes\n')
+        compare(commit_message(ws, 'a staged diff'), expected='Tidy the notes')
+        compare(
+            runs,
+            expected=[
+                HeadlessRun(
+                    'claude',
+                    ws,
+                    'workspace-clean',
+                    doctor_checks._COMMIT_PROMPT,
+                    'a staged diff',
+                    'haiku',
+                    Tools.NONE,
+                    True,
+                    60.0,
+                )
+            ],
+        )
 
-    def test_empty_reply_falls_back(self, replace: Replacer) -> None:
-        Popen = MockPopen()
-        replace.in_module(subprocess.Popen, Popen)
-        Popen.set_command(_commit_cmd(), stdout=b'  \n')
-        compare(commit_message('a staged diff'), expected='Snapshot workspace changes')
+    def test_follows_the_workspace_harness(self, tmpdir: TempDir, replace: Replacer) -> None:
+        ws = _ws(tmpdir)
+        tmpdir.dump(ws / 'config.yaml', {'kind': 'workspace', 'agent': {'harness': 'other'}})
+        register_other_harness(replace)
+        runs = capture_runs(replace, 'Tidy the notes')
+        commit_message(ws, 'a staged diff')
+        compare(
+            runs,
+            expected=[
+                HeadlessRun(
+                    'other',
+                    ws,
+                    'workspace-clean',
+                    doctor_checks._COMMIT_PROMPT,
+                    'a staged diff',
+                    'tiny',
+                    Tools.NONE,
+                    True,
+                    60.0,
+                )
+            ],
+        )
 
-    def test_claude_missing_falls_back(self, replace: Replacer) -> None:
-        Popen = MockPopen()
-        replace.in_module(subprocess.Popen, Popen)
-        Popen.set_command(_commit_cmd(), behaviour=_missing_claude)
-        compare(commit_message('a staged diff'), expected='Snapshot workspace changes')
+    def test_unknown_harness_falls_back(self, tmpdir: TempDir, replace: Replacer) -> None:
+        ws = _ws(tmpdir)
+        tmpdir.dump(ws / 'config.yaml', {'kind': 'workspace', 'agent': {'harness': 'ghost'}})
+        runs = capture_runs(replace, 'Tidy the notes')
+        compare(commit_message(ws, 'a staged diff'), expected='Snapshot workspace changes')
+        compare(runs, expected=[])
 
-    def test_nonzero_exit_falls_back(self, replace: Replacer) -> None:
-        Popen = MockPopen()
-        replace.in_module(subprocess.Popen, Popen)
-        Popen.set_command(_commit_cmd(), returncode=1)
-        compare(commit_message('a staged diff'), expected='Snapshot workspace changes')
+    def test_empty_reply_falls_back(self, tmpdir: TempDir, replace: Replacer) -> None:
+        capture_runs(replace, '  \n')
+        compare(commit_message(_ws(tmpdir), 'a staged diff'), expected='Snapshot workspace changes')
+
+    def test_failed_run_falls_back(self, tmpdir: TempDir, replace: Replacer) -> None:
+        capture_runs(replace, RunError('claude exited 1'))
+        compare(commit_message(_ws(tmpdir), 'a staged diff'), expected='Snapshot workspace changes')
 
 
 class TestClaudeHooks:

@@ -1,12 +1,13 @@
 import subprocess
+from functools import partial
 from collections.abc import Sequence
 from pathlib import Path
-from subprocess import CalledProcessError, CompletedProcess
+from subprocess import CompletedProcess
 from typing import Any
 
 from giterator import GitError
 from giterator.testing import Repo
-from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
+from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare, like
 from testfixtures.loguru import LoguruSource
 
 from chimera.commands.goal.pr import PrResult, _head, pr
@@ -14,7 +15,9 @@ from chimera.commands.worktree.add import add
 from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.git import Git
-from tests.cli import Command, action_logs
+from chimera.agents import RunError, Tools
+from chimera.agents.registry import resolve_spec
+from tests.cli import Command, HeadlessRun, action_logs, capture_runs, register_other_harness
 
 PR_URL = 'https://github.com/o/r/pull/7'
 
@@ -40,32 +43,22 @@ def _published(tmpdir: TempDir, git_repo: Repo) -> Path:
 _real_run = subprocess.run
 
 
-def _outside(
-    replace: Replacer,
-    open_prs: str = '[]',
-    title: str = 'Compressed why\n',
-    claude_fails: bool = False,
-    claude_missing: bool = False,
-) -> list[tuple[list[str], str | None]]:
-    """Stub the world outside git — gh and the title model — recording every call.
+def _outside(replace: Replacer, open_prs: str = '[]') -> list[tuple[list[str], str | None]]:
+    """
+    Stub gh, recording every call.
 
     Anything else (git runs through :data:`subprocess.run` too, via giterator) is
-    delegated to the real thing.
+    delegated to the real thing. The description model is stubbed separately, with
+    :func:`tests.cli.capture_runs`, by the tests that get as far as composing.
     """
     calls: list[tuple[list[str], str | None]] = []
 
     def run(args: Sequence[str], *rest: Any, **kw: Any) -> CompletedProcess[Any]:
         cmd = list(args)
-        if cmd[0] not in ('gh', 'claude'):
+        if cmd[0] != 'gh':
             return _real_run(args, *rest, **kw)
         fed = kw.get('input')
         calls.append((cmd, fed if isinstance(fed, str) else None))
-        if cmd[0] == 'claude':
-            if claude_missing:
-                raise FileNotFoundError('claude')
-            if claude_fails:
-                raise CalledProcessError(1, cmd, stderr='model overloaded')
-            return CompletedProcess(cmd, 0, stdout=title, stderr='')
         if cmd[:3] == ['gh', 'pr', 'list']:
             return CompletedProcess(cmd, 0, stdout=open_prs, stderr='')
         return CompletedProcess(cmd, 0, stdout=f'{PR_URL}\n', stderr='')
@@ -76,10 +69,6 @@ def _outside(
 
 def _created_with(calls: list[tuple[list[str], str | None]]) -> list[str] | None:
     return next((args for args, _ in calls if args[:3] == ['gh', 'pr', 'create']), None)
-
-
-def _prompt_fed(calls: list[tuple[list[str], str | None]]) -> str:
-    return next(args[2] for args, _ in calls if args[0] == 'claude')
 
 
 def _pr(tmpdir: TempDir, repo_path: Path, goal: str = 'g', **kw: Any) -> PrResult:
@@ -105,6 +94,7 @@ def test_single_commit_titles_and_bodies_from_its_message(
         'work', message='Do the thing\n\nBecause reasons.'
     )
     calls = _outside(replace)
+    runs = capture_runs(replace)
     result = _pr(tmpdir, git_repo.path)
     compare(
         result,
@@ -122,7 +112,7 @@ def test_single_commit_titles_and_bodies_from_its_message(
         ),
     )
     compare(_full(origin, 'g'), expected=_full(git_repo.path, 'g/agent'))
-    assert not any(args[0] == 'claude' for args, _ in calls)  # nothing to compress
+    compare(runs, expected=[])  # nothing to compress
     created = _created_with(calls)
     assert created is not None
     assert '--title' in created and created[created.index('--title') + 1] == 'Do the thing'
@@ -137,14 +127,19 @@ def test_multi_commit_description_is_written_by_the_model(
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one', message='First why\n\nDetail one.')
     agent.commit_content('two', message='Second why')
-    calls = _outside(replace, title='Compressed why\n\nBecause of BCK-1234.\n')
+    calls = _outside(replace)
+    runs = capture_runs(replace, 'Compressed why\n\nBecause of BCK-1234.\n')
     result = _pr(tmpdir, git_repo.path)
     compare(result.title, expected='Compressed why')
     compare(result.body, expected='Because of BCK-1234.')
-    compare(  # stdin is closed on the model: piped input must never leak into the prompt
-        next(inp for args, inp in calls if args[0] == 'claude'), expected=''
+    [run] = runs
+    fed = run.prompt  # the default template, with the commit messages substituted in
+    compare(
+        run,
+        expected=HeadlessRun(
+            'claude', git_repo.path, 'goal pr', fed, '', 'haiku', Tools.NONE, True, 120.0
+        ),
     )
-    fed = _prompt_fed(calls)  # the default template, with the commit messages substituted in
     assert 'First why' in fed and 'Detail one.' in fed and 'Second why' in fed
     assert 'succinct summary of WHY' in fed
     assert '`g` of proj, targeting `main`' in fed
@@ -160,9 +155,25 @@ def test_projects_own_pr_template_wins(tmpdir: TempDir, git_repo: Repo, replace:
     agent.commit_content('one', message='First why')
     agent.commit_content('two', message='Second why')
     tmpdir.write('prompts/pr.md', 'THE $PROJECT DANCE for $GOAL:\n\n$COMMITS\n')
-    calls = _outside(replace)
+    _outside(replace)
+    runs = capture_runs(replace, 'Compressed why')
     _pr(tmpdir, git_repo.path)
-    compare(_prompt_fed(calls), expected='THE proj DANCE for g:\n\nFirst why\n\nSecond why\n')
+    compare(
+        runs,
+        expected=[
+            HeadlessRun(
+                'claude',
+                git_repo.path,
+                'goal pr',
+                'THE proj DANCE for g:\n\nFirst why\n\nSecond why\n',
+                '',
+                'haiku',
+                Tools.NONE,
+                True,
+                120.0,
+            )
+        ],
+    )
 
 
 def test_refuses_when_the_model_fails(tmpdir: TempDir, git_repo: Repo, replace: Replacer) -> None:
@@ -170,27 +181,11 @@ def test_refuses_when_the_model_fails(tmpdir: TempDir, git_repo: Repo, replace: 
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one')
     agent.commit_content('two')
-    _outside(replace, claude_fails=True)
+    _outside(replace)
+    capture_runs(replace, RunError('model overloaded'))
     with ShouldRaise(
         UserError(
             'could not write the PR description (model overloaded) — '
-            'write it yourself: gh pr create --head g --base main'
-        )
-    ):
-        _pr(tmpdir, git_repo.path)
-
-
-def test_refuses_when_the_model_binary_is_missing(
-    tmpdir: TempDir, git_repo: Repo, replace: Replacer
-) -> None:
-    _published(tmpdir, git_repo)
-    agent = Repo(tmpdir / 'worktrees' / 'g@agent')
-    agent.commit_content('one')
-    agent.commit_content('two')
-    _outside(replace, claude_missing=True)
-    with ShouldRaise(
-        UserError(
-            'could not write the PR description (claude) — '
             'write it yourself: gh pr create --head g --base main'
         )
     ):
@@ -204,7 +199,8 @@ def test_refuses_when_the_model_answers_nothing(
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one')
     agent.commit_content('two')
-    _outside(replace, title='  \n')
+    _outside(replace)
+    capture_runs(replace, '  \n')
     with ShouldRaise(
         UserError(
             'the PR description model answered nothing — '
@@ -212,6 +208,39 @@ def test_refuses_when_the_model_answers_nothing(
         )
     ):
         _pr(tmpdir, git_repo.path)
+
+
+def test_an_unknown_harness_blocks_only_a_pr_that_needs_writing(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer
+) -> None:
+    _published(tmpdir, git_repo)
+    agent = Repo(tmpdir / 'worktrees' / 'g@agent')
+    agent.commit_content('one', message='Do the thing')
+    _outside(replace)
+    ghost = partial(resolve_spec, 'ghost', None)
+    compare(
+        _pr(tmpdir, git_repo.path, spec=ghost),
+        expected=PrResult(
+            'g/agent',
+            'origin',
+            'g',
+            'g',
+            'main',
+            _short(git_repo.path, 'g/agent'),
+            'Do the thing',
+            '',
+            PR_URL,
+            True,
+        ),
+    )
+    agent.commit_content('two')
+    with ShouldRaise(
+        UserError(
+            "could not write the PR description (no harness 'ghost' (available: claude)) — "
+            'write it yourself: gh pr create --head g --base main'
+        )
+    ):
+        _pr(tmpdir, git_repo.path, spec=ghost)
 
 
 def test_existing_pr_is_reported_not_duplicated(
@@ -232,15 +261,12 @@ def test_existing_pr_skips_the_model(tmpdir: TempDir, git_repo: Repo, replace: R
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one')
     agent.commit_content('two')
-    calls = _outside(replace, open_prs='[{"url": "https://github.com/o/r/pull/3"}]')
+    _outside(replace, open_prs='[{"url": "https://github.com/o/r/pull/3"}]')
+    runs = capture_runs(replace)
     result = _pr(tmpdir, git_repo.path)
     compare(result.url, expected='https://github.com/o/r/pull/3')
     compare((result.title, result.body), expected=('', ''))  # the PR already carries its own
-    assert not any(args[0] == 'claude' for args, _ in calls)
-
-
-def _claude_calls(calls: list[tuple[list[str], str | None]]) -> int:
-    return sum(1 for args, _ in calls if args[0] == 'claude')
+    compare(runs, expected=[])
 
 
 def test_dry_previews_exactly_what_the_real_run_ships(
@@ -250,10 +276,11 @@ def test_dry_previews_exactly_what_the_real_run_ships(
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one')
     agent.commit_content('two')
-    calls = _outside(replace, title='Compressed why\n\nBecause.\n')
+    calls = _outside(replace)
+    runs = capture_runs(replace, 'Compressed why\n\nBecause.\n')
     previewed = _pr(tmpdir, git_repo.path, dry=Dry(True))
     result = _pr(tmpdir, git_repo.path)
-    compare(_claude_calls(calls), expected=1)  # the real run reused the preview's composition
+    compare(len(runs), expected=1)  # the real run reused the preview's composition
     compare((result.title, result.body), expected=(previewed.title, previewed.body))
     created = _created_with(calls)
     assert created is not None
@@ -267,11 +294,12 @@ def test_changed_commits_recompose_the_description(
     agent = Repo(tmpdir / 'worktrees' / 'g@agent')
     agent.commit_content('one')
     agent.commit_content('two')
-    calls = _outside(replace)
+    _outside(replace)
+    runs = capture_runs(replace, 'Compressed why')
     _pr(tmpdir, git_repo.path, dry=Dry(True))
     agent.commit_content('three')  # the previewed description no longer covers the branch
     _pr(tmpdir, git_repo.path, dry=Dry(True))
-    compare(_claude_calls(calls), expected=2)
+    compare(len(runs), expected=2)
 
 
 def test_dry_resolves_everything_but_pushes_and_opens_nothing(
@@ -508,6 +536,39 @@ def test_goal_pr_cli(tmpdir: TempDir, git_repo: Repo, replace: Replacer, command
                 'message': 'goal pr: opened',
             },
             end,
+        ],
+    )
+
+
+def test_goal_pr_cli_composes_with_the_configured_harness(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer, command: Command
+) -> None:
+    tmpdir.dump(
+        'config.yaml',
+        {'kind': 'project', 'repo': str(git_repo.path), 'agent': {'harness': 'other'}},
+    )
+    _published(tmpdir, git_repo)
+    agent = Repo(tmpdir / 'worktrees' / 'g@agent')
+    agent.commit_content('one')
+    agent.commit_content('two')
+    _outside(replace)
+    register_other_harness(replace)
+    runs = capture_runs(replace, 'Compressed why')
+    command.run('goal', 'pr', 'g')
+    compare(  # the prompt is the packaged template, pinned by the tests above
+        runs,
+        expected=[
+            like(
+                HeadlessRun,
+                platform='other',
+                cwd=git_repo.path,
+                name='goal pr',
+                input='',
+                model='tiny',
+                tools=Tools.NONE,
+                strict=True,
+                timeout=120.0,
+            )
         ],
     )
 

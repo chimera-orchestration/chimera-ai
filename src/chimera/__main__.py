@@ -1605,6 +1605,7 @@ def goal_pr(
         draft,
         to=_pr_remote(p, to),
         fetch=not offline,
+        spec=lambda: _spec(p, None, None),
         dry=dry_run,
     )
     for ref in result.cleared:

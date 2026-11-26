@@ -109,6 +109,17 @@ agents were the unfenced ones. Honesty, still: the fence is a fence, not a wall 
 holds no address is simply unfenced, and the wall is the harness permission layer. Its value is
 in not advertising footguns.
 
+## Model chores
+
+A few commands need a sentence of prose, not a session: `ch doctor`'s workspace-clean commit
+subject and `ch goal pr`'s multi-commit description. They run through the same harness
+cascade as the launchers (project `agent:`, then workspace, then the default — no flags), but
+headless (`Agent.run`) on the harness's own `small_model` (claude's: haiku) rather than the
+resolved launch model, with `tools=Tools.NONE` and any bulky material on stdin. No command
+names a harness binary or model itself, so a workspace configured for another harness never
+shells out to `claude`. A failed run raises `RunError`, harness-agnostic; what a failure
+*means* stays each caller's policy (doctor falls back to a generic subject, `goal pr` refuses).
+
 ## Chat: the captain and scoped conversations
 
 `ch chat` launches a conversation at the current scope, resolved like the listers: in a project
@@ -437,8 +448,9 @@ add/retire via the `CHECKS` tuple). Current checks:
   (skipped when the workspace isn't a git repo; `*/repo/` and `*/worktrees/` are gitignored, so
   only tracked workspace files count). Runs last, so it sweeps up the config/gitignore edits the
   earlier `--fix` checks just made. `--fix` stages everything (`git add -A`) and commits it with a
-  one-line message written by a lightweight model (`claude -p --model haiku` fed the staged diff);
-  if claude can't be reached it falls back to a generic subject so the commit still happens. The
+  one-line message written by the workspace harness's small model (see *Model chores*; the staged
+  diff on stdin); any failure — no answer, a harness the config can't resolve — falls back to a
+  generic subject so the commit still happens. The
   committed branch's before/after shas are logged for recovery
 
 Reports findings and exits non-zero while any remain unresolved.
@@ -598,8 +610,8 @@ HEAD-sensitive pre-push hooks see the repo itself. Nothing local is deleted or s
 the goal keeps working until the PR lands, after which `goal merge` (or `goal finish`) cleans
 up as usual. Title and body: a single-commit branch reuses its subject and body verbatim —
 the same content GitHub itself prefills from a lone commit, computed locally so `--dry` can
-preview it. A multi-commit branch's description is *written* by a model
-(`claude -p --model haiku`, doctor's workspace-clean pattern) from the project's own
+preview it. A multi-commit branch's description is *written* by the project harness's small
+model (see *Model chores*) from the project's own
 `prompts/pr.md` when present, else the packaged default — the customisation point: a
 project's template encodes its own PR dance (required sections, ticket-linking conventions),
 the default asks for a succinct *why* with any referenced tickets/issues/threads linked and

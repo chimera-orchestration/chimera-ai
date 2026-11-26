@@ -8,7 +8,8 @@ from pathlib import Path
 from giterator import GitError
 from loguru import logger
 
-from chimera.agents import BRANCHED
+from chimera.agents import BRANCHED, Tools
+from chimera.agents.registry import resolve_spec
 
 from chimera.archive import (
     archive,
@@ -30,6 +31,7 @@ from chimera.commands.doctor.core import (
 )
 from chimera.commands.hook import install as hook_install
 from chimera.commands.init import TEMPLATE
+from chimera.config import UserError, WorkspaceConfig, load_config
 from chimera.git import Git
 from chimera.worktrees import (
     AGENT,
@@ -1118,10 +1120,7 @@ class BgIsolationCheck:
         yield Finding(self.name, message, resolved=fixing, fixable=True)
 
 
-# The lightweight model `commit_message` asks to summarise a workspace's staged changes,
-# and the message it falls back to when claude can't be reached (so the fix still commits —
-# leaving nothing uncommitted is the point, a perfect subject line is not).
-_COMMIT_MODEL = 'haiku'
+# the fallback keeps --fix committing: leaving nothing uncommitted beats a good subject
 _COMMIT_PROMPT = (
     'Write a single-line git commit message (max 72 chars, imperative mood, no trailing '
     'period, no type prefix) summarising the staged changes in this Chimera workspace, '
@@ -1129,26 +1128,40 @@ _COMMIT_PROMPT = (
     'stdin. Output only the message.'
 )
 _COMMIT_FALLBACK = 'Snapshot workspace changes'
+_COMMIT_TIMEOUT = 60.0  # a stalled model must not leave the workspace staged forever
 
 
-def commit_message(diff: str) -> str:
-    """A one-line commit message for a staged diff, from a lightweight model.
+def commit_message(workspace: Path, diff: str) -> str:
+    """
+    A one-line commit message for a staged diff, from the workspace harness's small model.
 
-    Shells out to ``claude -p`` with a small model, feeding it the diff on stdin. Any failure
-    (claude absent, non-zero exit, empty reply) falls back to a generic subject so ``--fix``
-    still commits — its job is to leave nothing uncommitted, not to write the perfect message.
+    The harness is the one the workspace's ``agent:`` block names (the default harness when
+    it names none, or the config won't load — doctor may not have repaired it yet), run
+    headless with no tools and the diff on stdin. Any failure — a config that won't resolve
+    a harness, a run that errors, an empty reply — falls back to a generic subject so
+    ``--fix`` still commits: its job is to leave nothing uncommitted, not to write the
+    perfect message. A model that stalls past ``_COMMIT_TIMEOUT`` is a failure like any
+    other.
     """
     try:
-        result = subprocess.run(
-            ['claude', '-p', _COMMIT_PROMPT, '--model', _COMMIT_MODEL],
+        agent = resolve_spec(
+            None,
+            None,
+            config.agent if isinstance(config := load_config(workspace), WorkspaceConfig) else None,
+        ).agent
+        reply = agent.run(
+            workspace,
+            'workspace-clean',
+            _COMMIT_PROMPT,
             input=diff,
-            capture_output=True,
-            text=True,
-            check=True,
+            model=agent.small_model,
+            tools=Tools.NONE,
+            timeout=_COMMIT_TIMEOUT,
+            strict=True,
         )
-    except (OSError, subprocess.CalledProcessError):
+    except UserError:  # RunError included
         return _COMMIT_FALLBACK
-    return result.stdout.strip() or _COMMIT_FALLBACK
+    return reply.strip() or _COMMIT_FALLBACK
 
 
 class WorkspaceCommitCheck:
@@ -1175,7 +1188,7 @@ class WorkspaceCommitCheck:
         head = git('rev-parse', '--abbrev-ref', 'HEAD').strip()  # branch name, or 'HEAD' detached
         with git.ref_log(f'{self.name}: refs', head):
             git('add', '-A')
-            message = commit_message(git('diff', '--cached'))
+            message = commit_message(workspace, git('diff', '--cached'))
             git('commit', '-m', message)
         yield Finding(self.name, f'{workspace} committed: {message}', resolved=True, fixable=True)
 

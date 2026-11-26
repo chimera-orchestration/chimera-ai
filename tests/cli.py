@@ -15,15 +15,17 @@ makes the dict-typed ``check`` the one ty sees — with no per-test annotation c
 
 import os
 import re
+from operator import getitem
 import subprocess
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from testfixtures import Command as _Command
 from testfixtures import TempDir
-from testfixtures import LogCapture, Replacer
+from testfixtures import LogCapture, Replacer, not_there
 from testfixtures.command import AbstractRun, CheckResult
 from testfixtures.comparing import compare
 from testfixtures.loguru import LoguruSource
@@ -32,6 +34,9 @@ from testfixtures.outputcapture import OutputCapture
 from typer._click.core import Command as ClickCommand
 from typer.core import TyperGroup
 
+from chimera.agents import Tools
+from chimera.agents.claude import Claude
+from chimera.agents.registry import AGENTS
 from chimera.archive import Archive, ArchiveSession
 from chimera.logging import configure
 from chimera.processes import process_create_time
@@ -152,6 +157,80 @@ def capture_launches(replace: Replacer) -> list[object]:
 
     replace.in_module(subprocess.Popen, fake_popen)
     return calls
+
+
+@dataclass(frozen=True)
+class HeadlessRun:
+    """
+    One :meth:`~chimera.agents.Agent.run` as :func:`capture_runs` saw it.
+    """
+
+    platform: str
+    cwd: Path
+    name: str
+    prompt: str
+    input: str
+    model: str | None
+    tools: Tools
+    strict: bool
+    timeout: float | None
+
+
+def capture_runs(replace: Replacer, reply: str | Exception = '') -> list[HeadlessRun]:
+    """
+    Stub every harness's headless run, recording each call; it answers ``reply``, or raises it.
+
+    Stubbed at the adapter method rather than the subprocess: the argv a harness builds is
+    pinned once, in ``tests/agents/test_claude.py``; a caller's tests pin what it asked for.
+    """
+    runs: list[HeadlessRun] = []
+
+    def run(
+        self: Claude,
+        cwd: Path,
+        name: str,
+        prompt: str,
+        extra: Sequence[str] = (),
+        *,
+        input: str = '',
+        model: str | None = None,
+        context: Path | None = None,
+        tools: Tools = Tools.READONLY,
+        timeout: float | None = None,
+        strict: bool = False,
+    ) -> str:
+        runs.append(
+            HeadlessRun(self.platform, cwd, name, prompt, input, model, tools, strict, timeout)
+        )
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    replace.on_class(Claude.run, run)
+    return runs
+
+
+class OtherHarness(Claude):
+    """
+    A second registered harness, so a test can prove a caller follows the configured one.
+    """
+
+    platform = 'other'
+    small_model = 'tiny'
+
+
+def register_other_harness(replace: Replacer) -> None:
+    """
+    Register :class:`OtherHarness` as ``other`` for the length of the test.
+    """
+    replace(
+        target=not_there,
+        container=AGENTS,
+        accessor=getitem,
+        name='other',
+        replacement=OtherHarness(),
+        strict=False,
+    )
 
 
 class _LaunchedProcess:

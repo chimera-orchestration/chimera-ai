@@ -1,5 +1,6 @@
 import json
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -8,6 +9,8 @@ from string import Template
 from giterator import GitError
 from loguru import logger
 
+from chimera.agents import Tools
+from chimera.agents.registry import AgentSpec
 from chimera.commands.goal.merge import source_branch
 from chimera.commands.prompt import resolve
 from chimera.config import UserError
@@ -19,10 +22,7 @@ from chimera.worktrees import (
     goal_branch_actors,
 )
 
-# The model `_compose` asks to write a multi-commit branch's PR description from a
-# project-customisable prompt (see that function). Kept lightweight, as doctor's
-# workspace-clean commit writer is — the template carries the judgement.
-_COMPOSE_MODEL = 'haiku'
+_COMPOSE_TIMEOUT = 120.0  # past this, writing it by hand is the faster path
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,7 @@ def pr(
     draft: bool = False,
     to: str | None = None,
     fetch: bool = True,
+    spec: Callable[[], AgentSpec] = AgentSpec,
     dry: Dry = Dry(),
 ) -> PrResult:
     """Publish a finished goal as a pull request, leaving every local branch standing.
@@ -135,7 +136,16 @@ def pr(
         title, body = commits[0]  # what github itself would prefill from the lone commit
     elif existing is None:
         title, body = _compose(
-            _description_cache(git, goal), prompts_dir, project, goal, head, base, source, commits
+            spec,
+            repo,
+            _description_cache(git, goal),
+            prompts_dir,
+            project,
+            goal,
+            head,
+            base,
+            source,
+            commits,
         )
     else:
         title, body = '', ''  # the open PR already carries its description; nothing to write
@@ -279,6 +289,8 @@ def _description_cache(git: Git, goal: str) -> Path:
 
 
 def _compose(
+    spec: Callable[[], AgentSpec],
+    repo: Path,
     cache: Path,
     prompts_dir: Path,
     project: str,
@@ -288,7 +300,8 @@ def _compose(
     source: str,
     commits: list[tuple[str, str]],
 ) -> tuple[str, str]:
-    """A multi-commit branch's ``(title, body)``, written by a model to the project's spec.
+    """
+    A multi-commit branch's ``(title, body)``, written by a model to the project's spec.
 
     The prompt is the project's ``prompts/pr.md`` when present, else the packaged default —
     the customisation point: each project's template encodes its own PR dance (required
@@ -296,9 +309,14 @@ def _compose(
     *why* with any referenced issues or tickets linked, and forbids restating the diff or
     the commit list. Rendered with :class:`string.Template` (``$PROJECT``, ``$GOAL``,
     ``$BASE``, ``$SOURCE``, ``$COMMITS`` — the branch's full commit messages, oldest
-    first). The model's first output line is the title, the rest the body. Any failure —
-    no model, non-zero exit, empty answer — refuses with the ``gh pr create`` line to run
-    by hand: a placeholder description is worse than a human moment.
+    first). The harness runs it headless in ``repo`` on its small model, with no tools —
+    the template carries the judgement. ``spec`` is resolved only here, so a config naming
+    an unusable harness blocks just the PRs that need writing, never one that doesn't.
+    The model's first output line is the title, the rest the body. Any failure — a harness
+    that won't resolve, a run that errors or overruns ``_COMPOSE_TIMEOUT``, an empty
+    answer — refuses with the
+    ``gh pr create`` line to run by hand: a placeholder description is worse than a human
+    moment.
 
     The answer is cached at ``cache``, keyed by a hash of the exact prompt, and reused
     while that prompt is unchanged — so the title and body a ``--dry`` previewed are
@@ -320,19 +338,18 @@ def _compose(
             return _title_and_body(cached)
     by_hand = f'write it yourself: gh pr create --head {head} --base {base}'
     try:
-        result = subprocess.run(
-            ['claude', '-p', prompt, '--model', _COMPOSE_MODEL],
-            input='',  # claude in print mode reads piped stdin to EOF — never hand it ours
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except OSError as error:
+        agent = spec().agent
+        output = agent.run(
+            repo,
+            'goal pr',
+            prompt,
+            model=agent.small_model,
+            tools=Tools.NONE,
+            timeout=_COMPOSE_TIMEOUT,
+            strict=True,
+        ).strip()
+    except UserError as error:  # RunError, or a configured harness that isn't registered
         raise UserError(f'could not write the PR description ({error}) — {by_hand}') from None
-    except subprocess.CalledProcessError as error:
-        detail = (error.stderr or '').strip() or str(error)
-        raise UserError(f'could not write the PR description ({detail}) — {by_hand}') from None
-    output = result.stdout.strip()
     title, body = _title_and_body(output)
     if not title:
         raise UserError(f'the PR description model answered nothing — {by_hand}')
