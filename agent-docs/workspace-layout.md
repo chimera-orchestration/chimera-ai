@@ -148,7 +148,7 @@ worktrees; branch + worktree via the goal machinery, refs on the `errand: refs` 
 the target's rendered context and agent role stamp, then a headless blocking run
 (`Agent.run`) on a guardrailed prompt. The guardrail is affirmative — identity plus "your
 final message is the report, captured verbatim" — never a prohibition list: the harness's
-read-only tool wall (`readonly=True`; claude maps it to `--allowedTools` — Read/Grep/Glob
+read-only tool wall (`tools=Tools.READONLY`; claude maps it to `--allowedTools` — Read/Grep/Glob
 plus curated git Bash) blocks Write/Edit and general Bash. Not watertight: claude's
 allowlist prefix-matches, so the git commands admit git's own writing flags (e.g.
 `--output`) — an accepted, bounded residual; the ephemeral worktree, the sweep and the
@@ -158,7 +158,7 @@ polling: background the `ch errand` invocation itself for concurrency, or bound 
 
 The report is delivered by *chimera*, not the errand: printed to stdout, or written to
 `--out <path>` (resolved against the caller's cwd) with an `errand: result` log line binding
-path/bytes/sha256 — the audit twin of `context: rendered`; the harness's `errand: run` line
+path/bytes/sha256 — the audit twin of `context: rendered`; the harness's `agent: run` line
 binds the session id, the pointer back to the transcript. The goal is then swept through
 `worktree rm`'s safety checks: a clean, trivially merged errand vanishes; one that somehow
 left work behind is reported and left standing — never an errand failure, the report was

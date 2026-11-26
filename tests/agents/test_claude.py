@@ -11,7 +11,7 @@ from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 from testfixtures.popen import MockPopen
 
 from chimera import agents
-from chimera.agents import Agent, AgentSession
+from chimera.agents import Agent, AgentSession, RunError, Tools
 from chimera.agents.claude import (
     ENV_FILE_VAR,
     READONLY_TOOLS,
@@ -293,20 +293,48 @@ class TestRun:
         full_logs.check(
             {
                 'level': 'INFO',
-                'message': 'errand: run',
-                'session': 'proj@errand-abc123@agent',
+                'message': 'agent: run',
+                'run': 'proj@errand-abc123@agent',
                 'session_id': 'abc-123',
                 'cost_usd': 0.014,
                 'duration_ms': 1969,
             }
         )
 
-    def test_writable_run_carries_no_tool_wall(self, tmpdir: TempDir, replace: Replacer) -> None:
+    def test_default_tools_carry_no_tool_wall(self, tmpdir: TempDir, replace: Replacer) -> None:
         Popen = _printed(replace)
-        Claude().run(tmpdir.makedir('wt'), 'n', 'p', readonly=False)
+        Claude().run(tmpdir.makedir('wt'), 'n', 'p', tools=Tools.DEFAULT)
         compare(
             Popen.all_calls[0].args[0], expected=['claude', '-p', '--output-format', 'json', 'p']
         )
+
+    def test_no_tools_empties_the_tool_set(self, tmpdir: TempDir, replace: Replacer) -> None:
+        Popen = _printed(replace)
+        Claude().run(tmpdir.makedir('wt'), 'n', 'p', tools=Tools.NONE)
+        compare(
+            Popen.all_calls[0].args[0],
+            expected=[
+                'claude',
+                '-p',
+                '--output-format',
+                'json',
+                '--tools=',
+                '--strict-mcp-config',
+                '--permission-mode=dontAsk',
+                'p',
+            ],
+        )
+
+    def test_input_is_fed_on_stdin(self, tmpdir: TempDir, replace: Replacer) -> None:
+        Popen = _printed(replace)
+        Claude().run(tmpdir.makedir('wt'), 'n', 'p', input='the diff')
+        compare(Popen.all_calls[1].args, expected=('the diff',))
+
+    def test_stdin_is_never_inherited(self, tmpdir: TempDir, replace: Replacer) -> None:
+        Popen = _printed(replace)
+        Claude().run(tmpdir.makedir('wt'), 'n', 'p')
+        compare(Popen.all_calls[0].kwargs['stdin'], expected=subprocess.PIPE)
+        compare(Popen.all_calls[1].args, expected=('',))
 
     def test_model_and_context_lead_matches_a_live_session(
         self, tmpdir: TempDir, replace: Replacer
@@ -349,7 +377,7 @@ class TestRun:
             raise subprocess.TimeoutExpired(cmd, timeout or 0)
 
         replace.in_module(subprocess.run, fake_run)
-        with ShouldRaise(subprocess.TimeoutExpired):
+        with ShouldRaise(RunError('claude did not finish within 5s')):
             Claude().run(tmpdir.makedir('wt'), 'n', 'p', timeout=5)
         compare(captured['timeout'], expected=5)
 
@@ -361,17 +389,19 @@ class TestRun:
         replace.in_module(subprocess.Popen, Popen)
         Popen.set_default(behaviour=_raising(error))
         worktree = tmpdir.makedir('wt')
-        with ShouldRaise(error):
+        with ShouldRaise(RunError('Invalid API key')) as raised:
             Claude().run(worktree, 'n', 'p')
-        # the exception's own text omits stderr, so this line is the only record of it
+        assert raised.raised.__cause__ is error
+        # only stderr's last line reaches the error, so this line is the full record
         full_logs.check(
             {
-                'level': 'ERROR',
-                'message': 'errand: run failed',
-                'session': 'n',
+                'level': 'WARNING',
+                'message': 'agent: run failed',
+                'run': 'n',
                 'cwd': str(worktree),
                 'returncode': 2,
                 'stderr': 'Invalid API key',
+                'stdout': '',
             }
         )
 
@@ -382,13 +412,99 @@ class TestRun:
         Popen = MockPopen()
         replace.in_module(subprocess.Popen, Popen)
         Popen.set_default(behaviour=_raising(error))
-        with ShouldRaise(error):
+        with ShouldRaise(RunError('x' * 3990 + ' the cause')):
             Claude().run(tmpdir.makedir('wt'), 'n', 'p')
         [entry] = full_logs.actual()
         stderr = entry['stderr']
         assert isinstance(stderr, str)
         compare(len(stderr), expected=4000)
         assert stderr.endswith(' the cause')
+
+    def test_silent_failure_names_the_exit_status(self, tmpdir: TempDir, replace: Replacer) -> None:
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(behaviour=_raising(subprocess.CalledProcessError(2, ['claude'])))
+        with ShouldRaise(RunError('claude exited 2')):
+            Claude().run(tmpdir.makedir('wt'), 'n', 'p')
+
+    def test_missing_binary_logs_then_raises(
+        self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(behaviour=_raising(FileNotFoundError('no claude')))
+        worktree = tmpdir.makedir('wt')
+        with ShouldRaise(RunError('claude could not be run: no claude')):
+            Claude().run(worktree, 'n', 'p')
+        full_logs.check(
+            {
+                'level': 'WARNING',
+                'message': 'agent: run failed',
+                'run': 'n',
+                'cwd': str(worktree),
+                'error': 'no claude',
+            }
+        )
+
+    def test_a_failure_reported_in_the_envelope_names_its_reason(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        stdout = '{"is_error": true, "result": "Credit balance is too low"}'
+        error = subprocess.CalledProcessError(1, ['claude'], output=stdout, stderr='')
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(behaviour=_raising(error))
+        with ShouldRaise(RunError('Credit balance is too low')):
+            Claude().run(tmpdir.makedir('wt'), 'n', 'p')
+
+    def test_the_envelope_reason_beats_stderr_noise(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        stdout = '{"is_error": true, "result": "Credit balance is too low"}'
+        stderr = '(node:123) Warning: something deprecated\n'
+        error = subprocess.CalledProcessError(1, ['claude'], output=stdout, stderr=stderr)
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(behaviour=_raising(error))
+        with ShouldRaise(RunError('Credit balance is too low')):
+            Claude().run(tmpdir.makedir('wt'), 'n', 'p')
+
+    def test_an_error_envelope_on_a_clean_exit_raises(
+        self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        _printed(replace, stdout='{"is_error": true, "result": "Prompt is too long"}')
+        worktree = tmpdir.makedir('wt')
+        with ShouldRaise(RunError('Prompt is too long')):
+            Claude().run(worktree, 'n', 'p')
+        full_logs.check(
+            {
+                'level': 'WARNING',
+                'message': 'agent: run failed',
+                'run': 'n',
+                'cwd': str(worktree),
+                'result': 'Prompt is too long',
+            }
+        )
+
+    def test_strict_refuses_an_unparseable_envelope(
+        self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        _printed(replace, stdout='not json at all')
+        worktree = tmpdir.makedir('wt')
+        with ShouldRaise(RunError('claude answered without a result envelope')):
+            Claude().run(worktree, 'n', 'p', strict=True)
+        full_logs.check(
+            {
+                'level': 'WARNING',
+                'message': 'agent: run failed',
+                'run': 'n',
+                'cwd': str(worktree),
+                'stdout': 'not json at all',
+            }
+        )
+
+    def test_run_error_is_a_user_error(self) -> None:
+        assert issubclass(RunError, UserError)  # the CLI prints it rather than a traceback
 
     def test_unparseable_envelope_degrades_to_raw_stdout(
         self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
@@ -398,8 +514,8 @@ class TestRun:
         full_logs.check(
             {
                 'level': 'WARNING',
-                'message': 'errand: run envelope did not parse, raw stdout',
-                'session': 'n',
+                'message': 'agent: run envelope did not parse, raw stdout',
+                'run': 'n',
             }
         )
 
@@ -411,8 +527,8 @@ class TestRun:
         full_logs.check(
             {
                 'level': 'WARNING',
-                'message': 'errand: run envelope did not parse, raw stdout',
-                'session': 'n',
+                'message': 'agent: run envelope did not parse, raw stdout',
+                'run': 'n',
             }
         )
 
@@ -483,7 +599,8 @@ class TestStop:
 
 def test_print_args_defaults() -> None:
     compare(
-        _print_args((), None, None, True), expected=['-p', '--output-format', 'json', _READONLY]
+        _print_args((), None, None, Tools.READONLY),
+        expected=['-p', '--output-format', 'json', _READONLY],
     )
 
 

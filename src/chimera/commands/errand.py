@@ -15,6 +15,7 @@ from secrets import token_hex
 
 from loguru import logger
 
+from chimera.agents import Tools
 from chimera.agents.registry import AgentSpec
 from chimera.commands.agent import refuse_restricted
 from chimera.commands.worktree.add import add
@@ -27,7 +28,7 @@ from chimera.worktrees import AGENT, branch, goals, worktree_path
 
 # Prepended to every errand prompt. Affirmative — identity and the report contract,
 # never a prohibition list: what an errand must not do is held by the harness's read-only
-# tool wall (``Agent.run(readonly=True)`` — a bounded git-flag leak accepted, see
+# tool wall (``Agent.run(tools=Tools.READONLY)`` — a bounded git-flag leak accepted, see
 # ``READONLY_TOOLS``) backed by the ephemeral worktree and sweep, not prose.
 GUARDRAIL = (
     'ERRAND: you are a one-shot research agent, dispatched into this repository to '
@@ -102,7 +103,7 @@ def errand(
             extra,
             model=spec.model,
             context=rendered,
-            readonly=True,
+            tools=Tools.READONLY,
             timeout=timeout,
         )
 

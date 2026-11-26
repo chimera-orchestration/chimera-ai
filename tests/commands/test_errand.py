@@ -10,6 +10,7 @@ from testfixtures import Replacer, ShouldRaise, TempDir, compare
 
 import chimera.__main__ as main
 import chimera.commands.errand as errand_mod
+from chimera.agents import Tools
 from chimera.agents.claude import Claude
 from chimera.agents.registry import AgentSpec
 from chimera.commands.agent import live
@@ -56,10 +57,12 @@ def _stub_run(
         prompt: str,
         extra: Sequence[str] = (),
         *,
+        input: str = '',
         model: str | None = None,
         context: Path | None = None,
-        readonly: bool = True,
+        tools: Tools = Tools.READONLY,
         timeout: float | None = None,
+        strict: bool = False,
     ) -> str:
         calls.append(
             {
@@ -69,7 +72,7 @@ def _stub_run(
                 'extra': tuple(extra),
                 'model': model,
                 'context': context,
-                'readonly': readonly,
+                'tools': tools,
                 'timeout': timeout,
             }
         )
@@ -125,7 +128,7 @@ class TestErrand:
                     'extra': (),
                     'model': None,
                     'context': None,
-                    'readonly': True,
+                    'tools': Tools.READONLY,
                     'timeout': None,
                 }
             ],
@@ -165,7 +168,7 @@ class TestErrand:
                     'extra': ('--verbose',),
                     'model': 'opus',
                     'context': tmpdir / 'ctx.md',
-                    'readonly': True,
+                    'tools': Tools.READONLY,
                     'timeout': 30,
                 }
             ],

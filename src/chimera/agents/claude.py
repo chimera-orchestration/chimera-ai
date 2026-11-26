@@ -14,7 +14,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from chimera.agents import BRANCHED, RESUME, STARTUP, Agent, AgentSession
+from chimera.agents import BRANCHED, RESUME, STARTUP, Agent, AgentSession, RunError, Tools
 from chimera.config import UserError
 from chimera.processes import process_create_time
 
@@ -70,7 +70,7 @@ ALLOW_BYPASS = '--allow-dangerously-skip-permissions'
 # and refuse both outright when chimera itself is driven by an AI agent (Agent.restricted)
 _BYPASS_FLAGS = frozenset({ALLOW_BYPASS, '--dangerously-skip-permissions'})
 
-# Agent.run's readonly capability hint in claude's own permission grammar: file inspection
+# Agent.run's READONLY capability in claude's own permission grammar: file inspection
 # plus git archaeology, nothing else — the wall blocks Write/Edit and general Bash outright.
 # Not watertight, though: claude's Bash allowlist is prefix-matching, so these curated git
 # commands admit git's own flags, including ones that write (e.g. `git log --output=<path>`)
@@ -111,6 +111,8 @@ class Claude(Agent):
     """
 
     platform = 'claude'
+
+    small_model = 'haiku'
 
     restricted = _BYPASS_FLAGS
 
@@ -186,53 +188,72 @@ class Claude(Agent):
         prompt: str,
         extra: Sequence[str] = (),
         *,
+        input: str = '',
         model: str | None = None,
         context: Path | None = None,
-        readonly: bool = True,
+        tools: Tools = Tools.READONLY,
         timeout: float | None = None,
+        strict: bool = False,
     ) -> str:
         """Run a one-shot headless claude session in ``cwd``; return its result text.
 
         ``claude -p --output-format json`` with the same model/context lead as a live
         session (``--append-system-prompt-file`` works in print mode too — verified
-        against the live CLI). ``readonly`` maps to an ``--allowedTools`` wall of
-        :data:`READONLY_TOOLS`. The JSON envelope's ``result`` is returned, its
-        session id / cost / duration landing on an ``errand: run`` log line — the
-        pointer back to the run's transcript. An envelope that doesn't parse degrades
-        to raw stdout (logged) rather than failing a run that already happened; a
-        non-zero exit raises — its captured stderr landing on an ``errand: run
-        failed`` ERROR line first, since ``CalledProcessError``'s own text omits it —
-        as does an exceeded ``timeout``.
+        against the live CLI), ``input`` piped to stdin (print mode reads it to EOF, so it
+        is never left to inherit ours). ``tools`` maps to claude's own grammar (see
+        :func:`_tool_args`). The JSON envelope's ``result`` is returned, its session id /
+        cost / duration landing on an ``agent: run`` log line — the pointer back to the
+        run's transcript — with ``name`` bound as ``run``, not ``session``: a chore's label
+        is no session's address. A failure's reason is the envelope's own ``result`` when
+        there is one (json mode reports there), else stderr's last line. Unless ``strict``, an envelope that doesn't parse degrades to raw
+        stdout (logged) rather than failing a run that already happened. A binary that
+        won't start, a non-zero exit, an envelope flagged ``is_error`` or an exceeded
+        ``timeout`` raises :class:`RunError`, after an ``agent: run failed`` WARNING —
+        whether a failure needs attention is the caller's call, not the adapter's.
         """
+        argv = ['claude', *_print_args(extra, model, context, tools), *extra, prompt]
+        failed = logger.bind(run=name, cwd=str(cwd))
         try:
             result = subprocess.run(
-                ['claude', *_print_args(extra, model, context, readonly), *extra, prompt],
+                argv,
                 cwd=cwd,
+                input=input,
                 capture_output=True,
                 text=True,
                 check=True,
                 timeout=timeout,
             )
         except subprocess.CalledProcessError as error:
-            logger.bind(
-                session=name,
-                cwd=str(cwd),
-                returncode=error.returncode,
-                stderr=_tail(error.stderr),
-            ).error('errand: run failed')
-            raise
+            stderr = _tail(error.stderr)
+            failed.bind(
+                returncode=error.returncode, stderr=stderr, stdout=_tail(error.stdout)
+            ).warning('agent: run failed')
+            reason = _envelope_result(error.stdout) or stderr.rsplit('\n', 1)[-1].strip()
+            raise RunError(reason or f'claude exited {error.returncode}') from error
+        except subprocess.TimeoutExpired as error:
+            failed.bind(timeout=timeout).warning('agent: run failed')
+            raise RunError(f'claude did not finish within {timeout:g}s') from error
+        except OSError as error:
+            failed.bind(error=str(error)).warning('agent: run failed')
+            raise RunError(f'claude could not be run: {error}') from error
         try:
             envelope = json.loads(result.stdout)
             text = str(envelope['result'])
         except (json.JSONDecodeError, TypeError, KeyError):
-            logger.bind(session=name).warning('errand: run envelope did not parse, raw stdout')
+            if strict:
+                failed.bind(stdout=_tail(result.stdout)).warning('agent: run failed')
+                raise RunError('claude answered without a result envelope') from None
+            logger.bind(run=name).warning('agent: run envelope did not parse, raw stdout')
             return result.stdout
+        if envelope.get('is_error'):
+            failed.bind(result=_tail(text)).warning('agent: run failed')
+            raise RunError(text.strip() or 'claude reported an error')
         logger.bind(
-            session=name,
+            run=name,
             session_id=envelope.get('session_id'),
             cost_usd=envelope.get('total_cost_usd'),
             duration_ms=envelope.get('duration_ms'),
-        ).info('errand: run')
+        ).info('agent: run')
         return text
 
     def session_id_from_env(self) -> str | None:
@@ -432,6 +453,17 @@ def _warn_missing_binary() -> None:
     logger.warning('agent: claude binary not found, reporting no sessions')
 
 
+def _envelope_result(stdout: str | None) -> str:
+    """
+    A failed run's own account of itself: the ``result`` of the JSON envelope on its
+    stdout, where json output mode reports errors; '' when there is none to read.
+    """
+    try:
+        return str(json.loads(stdout or '')['result']).strip()
+    except (json.JSONDecodeError, TypeError, KeyError):
+        return ''
+
+
 def _tail(stderr: str | None, limit: int = 4000) -> str:
     """The end of a captured stderr — where the error usually lands — trimmed for the log."""
     return (stderr or '').strip()[-limit:]
@@ -550,15 +582,30 @@ def _session_args(
 
 
 def _print_args(
-    extra: Sequence[str], model: str | None, context: Path | None, readonly: bool
+    extra: Sequence[str], model: str | None, context: Path | None, tools: Tools
 ) -> list[str]:
-    """The print-mode argv lead for :meth:`Claude.run`: no ``--bg``, no ``--name``.
-
-    ``readonly`` becomes a single ``--allowedTools=…`` token — the ``=`` form, because
-    claude parses the option as variadic and the two-token spelling would swallow the
-    trailing prompt positional (verified against the live CLI).
     """
-    args = ['-p', '--output-format', 'json', *_lead_args(extra, model, context)]
-    if readonly:
-        args.append(f'--allowedTools={",".join(READONLY_TOOLS)}')
-    return args
+    The print-mode argv lead for :meth:`Claude.run`: no ``--bg``, no ``--name``.
+    """
+    return ['-p', '--output-format', 'json', *_lead_args(extra, model, context), *_tool_args(tools)]
+
+
+def _tool_args(tools: Tools) -> list[str]:
+    """
+    :class:`~chimera.agents.Tools` in claude's grammar: no tools at all, an
+    ``--allowedTools=`` wall of :data:`READONLY_TOOLS`, or nothing (claude's default).
+
+    ``--tools=`` empties only the *built-in* set, so no-tools also drops every MCP server
+    (``--strict-mcp-config`` with no ``--mcp-config``) and pins ``dontAsk``, so nothing the
+    user's settings would auto-approve (an ``auto`` default mode) slips through. Always
+    the single-token ``=`` form — claude parses these options as variadic, and the
+    two-token spelling would swallow the trailing prompt positional (all verified against
+    the live CLI, including the run still reading stdin).
+    """
+    match tools:
+        case Tools.NONE:
+            return ['--tools=', '--strict-mcp-config', '--permission-mode=dontAsk']
+        case Tools.READONLY:
+            return [f'--allowedTools={",".join(READONLY_TOOLS)}']
+        case Tools.DEFAULT:
+            return []

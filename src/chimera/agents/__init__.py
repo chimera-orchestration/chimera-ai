@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Protocol
 
@@ -27,6 +28,30 @@ STARTUP, RESUME, BRANCHED = 'startup', 'resume', 'branched'
 """What :meth:`Agent.lifecycle` may answer — chimera's vocabulary, not any harness's.
 ``BRANCHED`` is the one that carries weight: a session split off another inherits an
 address it was never launched with, so it must be told apart from a cold start."""
+
+
+class Tools(StrEnum):
+    """
+    What a headless :meth:`Agent.run` may call — a capability, never a harness's flag spelling.
+
+    ``NONE`` for pure text-in/text-out work (a commit subject, a slug), ``READONLY`` for
+    research — file inspection plus VCS archaeology — and ``DEFAULT`` for whatever the
+    harness itself grants a headless run. Each adapter maps these onto its own permission
+    wall.
+    """
+
+    NONE = 'none'
+    READONLY = 'readonly'
+    DEFAULT = 'default'
+
+
+class RunError(UserError):
+    """
+    A headless :meth:`Agent.run` that produced no result: the harness couldn't be started,
+    exited non-zero, reported an error, or overran its timeout. The message is the
+    harness's own last word, so callers — and the CLI, which prints a ``UserError`` rather
+    than a traceback — can surface it without knowing which harness ran.
+    """
 
 
 @dataclass(frozen=True)
@@ -117,6 +142,12 @@ class Agent(ABC):
 
     platform: ClassVar[str]
 
+    small_model: ClassVar[str]
+    """
+    The harness's cheap, fast model, for the one-shot text chores chimera runs itself
+    (commit subjects, PR descriptions, goal slugs) where the launching model would be waste.
+    """
+
     restricted: ClassVar[frozenset[str]] = frozenset()
     """The harness's own permission-bypass spellings, refused in the ``--`` passthrough
     when chimera itself is driven by an AI agent (see ``commands.agent.refuse_restricted``)."""
@@ -177,20 +208,27 @@ class Agent(ABC):
         prompt: str,
         extra: Sequence[str] = (),
         *,
+        input: str = '',
         model: str | None = None,
         context: Path | None = None,
-        readonly: bool = True,
+        tools: Tools = Tools.READONLY,
         timeout: float | None = None,
+        strict: bool = False,
     ) -> str:
         """Run a one-shot headless session in ``cwd``; block and return its result text.
 
         The synchronous sibling of :meth:`start`: nothing to attach to and nothing left
-        behind — the call returns when the run does. ``readonly`` (the default) is a
-        harness-agnostic capability hint — read-only research tools, including VCS
-        archaeology — that each adapter maps to its own native permission wall; no
-        harness flag spellings appear at this level. ``name`` labels the run in logs (a
-        headless run may have no session object to carry it). ``timeout`` is in seconds;
-        ``None`` blocks until the run finishes.
+        behind — the call returns when the run does. ``input`` is fed on stdin — material
+        too bulky for the prompt (a diff, a PR body) — and is always *something*, so the
+        run never inherits the caller's own stdin. ``tools`` is a harness-agnostic
+        capability (see :class:`Tools`; read-only research by default) that each adapter
+        maps to its own native permission wall; no harness flag spellings appear at this
+        level. ``name`` labels the run in logs — a session address or a chore's own
+        label (a headless run may have no session object to carry it). ``timeout`` is in
+        seconds; ``None`` blocks until the run finishes.
+        Any failure to produce a result raises :class:`RunError`. ``strict`` is for callers
+        that ship the text as-is (a commit subject, a PR title): an answer the harness
+        can't vouch for is then a failure too, never a best-effort reply.
         """
         ...
 
