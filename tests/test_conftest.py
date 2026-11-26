@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 from testfixtures import Replacer, ShouldRaise, TempDir, compare
+from testfixtures.popen import MockPopen, Passthrough
 
 from chimera.agents.claude import Claude
 from chimera.archive import Archive
@@ -22,6 +23,22 @@ class TestNoRealHarness:
             subprocess.Popen(['/usr/local/bin/claude', 'agents', '--json'])
 
     def test_lets_every_other_command_through(self) -> None:
+        result = subprocess.run(['echo', 'hello'], capture_output=True, text=True)
+        compare(result.stdout, expected='hello\n')
+
+    def test_refuses_a_harness_passed_through_a_mock(self, replace: Replacer) -> None:
+        # Passthrough holds its own reference to the real Popen, taken before the guard went in
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(behaviour=Passthrough())
+        with ShouldRaise(AssertionError) as raised:
+            subprocess.Popen(['claude', '--name', 'proj@g@agent'])
+        assert 'tried to run the real harness binary' in str(raised.raised)
+
+    def test_lets_every_other_command_through_a_mock(self, replace: Replacer) -> None:
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(behaviour=Passthrough())
         result = subprocess.run(['echo', 'hello'], capture_output=True, text=True)
         compare(result.stdout, expected='hello\n')
 

@@ -9,7 +9,7 @@ import pytest
 from giterator import Git
 from loguru import logger
 from giterator.testing import DEFAULT_USER, Repo
-from testfixtures import LogCapture, Replacer, TempDir, not_there
+from testfixtures import LogCapture, Replacer, TempDir, not_there, popen
 
 from chimera.__main__ import app
 from chimera.agents.registry import AGENTS
@@ -39,6 +39,10 @@ def _no_real_harness(replace: Replacer) -> None:
     ``run`` is a wrapper *over* ``Popen``, so this one guard covers every spelling and
     sits below any layer a test — or the launcher — might otherwise stub. A test that
     means to observe a launch opts in with :func:`tests.cli.capture_launches`.
+
+    A :class:`~testfixtures.popen.MockPopen` passing a command through does not reach
+    ``subprocess.Popen`` at all — it calls a reference to the real one that testfixtures
+    took at import — so that door is guarded too.
     """
     real = subprocess.Popen
 
@@ -57,6 +61,7 @@ def _no_real_harness(replace: Replacer) -> None:
     # would otherwise be sent looking for tests.conftest.guarded
     guarded.__module__, guarded.__name__ = real.__module__, real.__name__
     replace.in_module(subprocess.Popen, guarded)
+    replace(target=popen.RealPopen, container=popen, name='RealPopen', replacement=guarded)
 
 
 @pytest.fixture(autouse=True)
