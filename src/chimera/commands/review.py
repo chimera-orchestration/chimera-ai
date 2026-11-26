@@ -1,6 +1,9 @@
 import json
+import re
 import subprocess
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from string import Template
 from urllib.parse import urlsplit
@@ -8,6 +11,7 @@ from urllib.parse import urlsplit
 from giterator import GitError
 from loguru import logger
 
+from chimera.agents import RunError, Tools
 from chimera.agents.registry import AgentSpec
 from chimera.commands.agent import agent
 from chimera.commands.prompt import REVIEW_STEP, resolve
@@ -20,9 +24,11 @@ from chimera.worktrees import (
     ACTORS,
     AGENT,
     HUMAN,
+    SEP,
     branch,
     checkout_here,
     registered_worktrees,
+    worktree_dirs,
     worktree_path,
 )
 
@@ -36,12 +42,35 @@ GUARDRAIL = (
 
 # The JSON gh resolves for us; headRefOid is the authoritative head commit (see _fetch_head).
 _PR_FIELDS = (
-    'number,headRefOid,headRefName,baseRefName,title,url,'
+    'number,headRefOid,headRefName,baseRefName,title,body,url,'
     'isCrossRepository,maintainerCanModify,state,headRepository,headRepositoryOwner'
 )
 
 # gh viewerPermission values that carry push access — what a maintainer-edit push requires.
 _PUSH_PERMISSIONS = frozenset({'ADMIN', 'MAINTAIN', 'WRITE'})
+
+# kept short: the goal rides in every address, which must stay readable in `ch agent ls`
+SLUG_PROMPT = (
+    'Name this pull request for a git branch. Its title and description are on stdin. '
+    'Reply with only a 2-4 word kebab-case slug saying what it changes: lowercase letters, '
+    'digits and hyphens, at most 30 characters, with no "pr" prefix and no PR number.'
+)
+_SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+){1,3}')
+_SLUG_MAX = 30
+_SLUG_BODY_MAX = 4000  # a title and an opening are plenty to name a PR by
+PR_MARKER = 'chimera-pr'  # branch.<b>.chimera-pr = <N>: review made this branch for PR N
+_SLUG_TIMEOUT = 60.0  # naming is a courtesy: a stalled model must not stall the review
+
+
+@dataclass(frozen=True)
+class ReviewResult:
+    """
+    The goal a review stood up (or found), the PR number it reviews, and its agent worktree.
+    """
+
+    goal: str
+    number: int
+    worktree: Path
 
 
 def review(
@@ -58,7 +87,7 @@ def review(
     spec: AgentSpec = AgentSpec(),
     context: Callable[[str, str], Path | None] | None = None,
     dry: Dry = Dry(),
-) -> Path:
+) -> ReviewResult:
     """Stand a goal up from pull request ``pr`` (number or URL) and launch a review agent.
 
     Resolves the PR through ``gh`` (authoritative ``headRefOid``), wires a tracking ref the
@@ -73,11 +102,14 @@ def review(
     the per-run knob for *how* the diff gets reviewed, leaving the surrounding template
     alone. A template with no such hole refuses it rather than dropping it silently.
 
+    The goal is ``pr-<N>-<slug>``, named once by ``spec``'s harness (see :func:`_goal`) —
+    or whatever goal for PR ``N`` already exists, reused verbatim.
+
     ``context`` is a factory keyed by ``(session name, goal)`` — called with the
-    *resolved* ``<project>@pr-<N>@agent`` and ``pr-<N>`` — the number is only known
-    here, once ``gh`` has resolved ``pr``, so a URL argument still lands its context
-    artifact (and the ``context: rendered`` log line) under the real session name.
-    Never called without ``launch``: no session, nothing to render for.
+    *resolved* ``<project>@<goal>@agent`` and goal — both only known here, once ``gh``
+    has resolved ``pr``, so a URL argument still lands its context artifact (and the
+    ``context: rendered`` log line) under the real session name. Never called without
+    ``launch``: no session, nothing to render for.
 
     ``launch=False`` (CLI ``--no-agent``) stops after the checkout: branches, worktree and
     upstream all stand, but no agent runs — kick one off later with ``ch agent start``. The
@@ -86,7 +118,6 @@ def review(
     Idempotent: an existing ``<goal>@agent`` worktree is reused, so a re-run only relaunches.
     The goal's branches are logged before/after creation (see ``agent-docs/logging.md``) —
     quiet when nothing changed, so a re-run or ``dry`` lands no ref line.
-    Returns the agent worktree.
     """
     if not launch and (dangerous or extra or review_step is not None):
         raise UserError(
@@ -102,7 +133,8 @@ def review(
     meta = _pr_metadata(repo, _pr_argument(git, pr, project))
     _check_pr_repo(git, meta['url'], project)
     number, head_oid = int(str(meta['number'])), str(meta['headRefOid'])
-    goal = f'pr-{number}'
+    cache = _slug_cache(git, number)
+    goal = _goal(git, repo, worktrees_root, number, meta, spec, cache)
     tracking = _wire_tracking(git, repo, meta, dry)
     agent_worktree = worktree_path(worktrees_root, goal, AGENT)
     with git.ref_log(
@@ -112,7 +144,8 @@ def review(
         goal=goal,
         worktree=str(agent_worktree),
     ):
-        dry(_ensure_goal, git, repo, worktrees_root, goal, head_oid, tracking)
+        dry(_ensure_goal, git, repo, worktrees_root, goal, number, head_oid, tracking)
+    dry(cache.unlink, missing_ok=True)  # the goal carries the name from here on
     if into is not None:
         dry(checkout_here, git, branch(goal, HUMAN), into, 'review')
     if launch:
@@ -128,7 +161,146 @@ def review(
             context(name, goal) if context is not None else None,
             dry,
         )
-    return agent_worktree
+    return ReviewResult(goal, number, agent_worktree)
+
+
+def _goal(
+    git: Git,
+    repo: Path,
+    worktrees_root: Path,
+    number: int,
+    meta: dict[str, object],
+    spec: AgentSpec,
+    cache: Path,
+) -> str:
+    """
+    The goal reviewing PR ``number``: an existing one, else ``pr-<N>-<slug>``, else ``pr-<N>``.
+
+    An existing goal wins outright (:func:`_existing_goal`), so a retitled PR never mints a
+    second goal and goals named before slugs existed keep working. Otherwise ``spec``'s
+    harness names it: its small model, no tools, the PR's title and body on stdin, asked for
+    a short kebab-case slug (:data:`SLUG_PROMPT`). A reply that isn't one, or a run that
+    fails or overruns :data:`_SLUG_TIMEOUT`, falls back to bare ``pr-<N>`` — a slug is a
+    courtesy, never a reason a review can't start. A good slug is cached at ``cache``
+    against the exact input it was named from, so a ``--dry`` preview that got one names
+    the goal the real run then creates (which consumes the entry); a fallback isn't
+    cached, so the real run gets another try. The entry lives until the goal is fully
+    stood up, so it also vouches for a goal a run died half-way through making: the next
+    run resumes it by name and marks it. A freshly minted name some other goal already
+    holds (``ch goal start pr-12-fix-it``, say) is never adopted: that falls back too.
+    Each way lands a ``review: goal`` line saying how the name was reached.
+    """
+    names = _goal_names(git, worktrees_root)
+    if (existing := _existing_goal(git, names, number)) is not None:
+        logger.bind(goal=existing, named='existing').info('review: goal')
+        return existing
+    bare = f'pr-{number}'
+
+    body = str(meta.get('body') or '')[:_SLUG_BODY_MAX]
+    fed = f'{meta["title"]}\n\n{body}'.strip()
+    key = sha256(f'{SLUG_PROMPT}\n{fed}'.encode()).hexdigest()
+    if cache.is_file():
+        stored, _, slug = cache.read_text().partition('\n')
+        if stored == key:  # review's own name for this PR: a goal by it is one we began
+            logger.bind(goal=f'{bare}-{slug}', named='cached', path=str(cache)).info('review: goal')
+            return f'{bare}-{slug}'
+    agent = spec.agent
+    try:
+        reply = agent.run(
+            repo,
+            'review',
+            SLUG_PROMPT,
+            input=fed,
+            model=agent.small_model,
+            tools=Tools.NONE,
+            timeout=_SLUG_TIMEOUT,
+            strict=True,
+        )
+    except RunError as error:
+        logger.bind(goal=bare, named='fallback', error=str(error)).warning('review: goal')
+        return bare
+    if (slug := _slug(reply, number)) is None:
+        logger.bind(goal=bare, named='fallback', reply=reply[:200]).warning('review: goal')
+        return bare
+    if (goal := f'{bare}-{slug}') in names:  # someone's own goal by that name: never adopt it
+        logger.bind(goal=bare, named='fallback', taken=goal).warning('review: goal')
+        return bare
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(f'{key}\n{slug}')
+    logger.bind(goal=goal, named='slug').info('review: goal')
+    return goal
+
+
+def _goal_names(git: Git, worktrees_root: Path) -> set[str]:
+    """
+    Every goal present in the repo: from its ``<goal>/<actor>`` branches or its
+    ``<goal>@<actor>`` worktree dirs, so a goal half torn down still counts.
+    """
+    branches = git('for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads/').split()
+    return {b.split('/', 1)[0] for b in branches if '/' in b} | {
+        d.name.split(SEP, 1)[0] for d in worktree_dirs(worktrees_root) if SEP in d.name
+    }
+
+
+def _existing_goal(git: Git, names: set[str], number: int) -> str | None:
+    """
+    The goal already reviewing PR ``number``: ``pr-<N>``, or a ``pr-<N>-…`` marked as one.
+
+    Bare ``pr-<N>`` counts by name alone — the only name review gave a goal before slugs.
+    A ``pr-<N>-…`` goal could equally be someone's own ``ch goal start pr-12-followup``,
+    so it counts only when one of its branches carries review's :data:`PR_MARKER` for
+    this PR — set on every run, so an interrupted first run is marked by the next, and
+    carried along by ``goal rename``. Never a bare prefix match: ``pr-12`` must not claim
+    ``pr-123-…``. Should two ever qualify, the first by name is taken, loudly.
+    """
+    bare = f'pr-{number}'
+    marked = {b.split('/', 1)[0] for b, n in _markers(git).items() if n == str(number)}
+    found = sorted(
+        name for name in names if name == bare or (name.startswith(f'{bare}-') and name in marked)
+    )
+    if len(found) > 1:
+        logger.bind(candidates=found, goal=found[0]).warning('review: several goals for one PR')
+    return found[0] if found else None
+
+
+def _markers(git: Git) -> dict[str, str]:
+    """
+    Every branch carrying :data:`PR_MARKER`, mapped to the PR number it names.
+    """
+    try:
+        lines = git('config', '--get-regexp', rf'^branch\..*\.{PR_MARKER}$').split('\n')
+    except GitError:
+        return {}  # no branch carries one
+    return {
+        key.removeprefix('branch.').removesuffix(f'.{PR_MARKER}'): value
+        for key, _, value in (line.partition(' ') for line in lines if line)
+    }
+
+
+def _slug(reply: str, number: int) -> str | None:
+    """
+    The model's reply as a goal slug, or ``None`` when it isn't one.
+
+    Forgiving about wrapping (whitespace, quotes, backticks, case), strict about shape: 2-4
+    kebab-case words of lowercase letters and digits, at most :data:`_SLUG_MAX` characters,
+    not echoing the ``pr`` prefix or the number the goal name already carries.
+    """
+    slug = reply.strip().strip('`\'"').strip().lower()
+    words = slug.split('-')
+    if len(slug) > _SLUG_MAX or not _SLUG.fullmatch(slug):
+        return None
+    if words[0] == 'pr' or str(number) in words:
+        return None
+    return slug
+
+
+def _slug_cache(git: Git, number: int) -> Path:
+    """
+    Where :func:`_goal` caches PR ``number``'s slug, in the shared git dir beside
+    ``goal pr``'s description cache.
+    """
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').strip())
+    return common / 'chimera' / 'review' / str(number)
 
 
 def _pr_argument(git: Git, pr: str, project: str) -> str:
@@ -224,7 +396,7 @@ def _wire_tracking(git: Git, repo: Path, meta: dict[str, object], dry: Dry) -> s
     has write on origin (the fork lands as a named remote — see ``_wire_fork``); else the
     read-only ``refs/pull/<N>/head``, which always exists and outlives a deleted fork or branch.
     A branch tracking the real head is one a human can push back to the PR from — the name
-    mismatch (``pr-<N>/human`` vs the head branch) still makes bare ``git push`` refuse, but
+    mismatch (``<goal>/human`` vs the head branch) still makes bare ``git push`` refuse, but
     git's refusal prints the exact ``git push <remote> HEAD:<branch>`` to run, instead of
     silently minting a junk branch. Every choice lands a ``review: tracking`` line, at WARNING
     when it's a degraded fallback.
@@ -382,13 +554,34 @@ def _wire_pr_ref(git: Git, number: int, head_oid: str, tracking: str) -> str:
 
 
 def _ensure_goal(
-    git: Git, repo: Path, worktrees_root: Path, goal: str, head_oid: str, tracking: str
+    git: Git,
+    repo: Path,
+    worktrees_root: Path,
+    goal: str,
+    number: int,
+    head_oid: str,
+    tracking: str,
 ) -> None:
-    """Create ``<goal>/{human,agent}`` at ``head_oid`` tracking ``tracking``; reuse if present."""
+    """
+    Create ``<goal>/{human,agent}`` at ``head_oid`` tracking ``tracking``; reuse if present.
+
+    Either way each branch is marked as PR ``number``'s (:data:`PR_MARKER`) — every run,
+    not only the creating one, so a run interrupted before marking is repaired by the next.
+    """
     if worktree_path(worktrees_root, goal, AGENT).resolve() not in registered_worktrees(git):
         add(repo, worktrees_root, goal=goal, actors=ACTORS, frm=head_oid, fetch=False)
         for actor in ACTORS:
             git('branch', f'--set-upstream-to={tracking}', branch(goal, actor))
+    markers = _markers(git)
+    marked = [
+        b
+        for b in (branch(goal, actor) for actor in ACTORS)
+        if markers.get(b) != str(number) and git.ref_exists(f'refs/heads/{b}')
+    ]
+    for b in marked:
+        git('config', f'branch.{b}.{PR_MARKER}', str(number))
+    if marked:
+        logger.bind(branches=marked, pr=number).info('review: marked')
 
 
 def _prompt(

@@ -211,7 +211,11 @@ Report with `dry.verb('Removed', 'Would remove')`. A command that mutates nothin
 `review`, `chat`): everything resolves for real — scope, spec cascade, rendered context (the
 file is written and logged; it's the same content-addressed artifact a real launch would use) —
 but every mutation (worktree/branch setup, the harness launch) routes through the same `Dry`,
-so nothing is created and nothing runs. The report names the target, then what would be
+so nothing is created and nothing runs. One carve-out, like the context render's: a model
+chore that *decides what the real run will produce* (`review`'s goal slug, `goal pr`'s
+description) runs for real and caches its answer, keyed by its exact input, in the repo's
+shared git dir — the preview would otherwise name a goal or show a description the real run
+then words differently. The report names the target, then what would be
 injected: harness/model, prompt, passthrough, the context sources (each glob searched with
 its match count — a `(0)` names the dir a missing directive should have been in), and the
 full context text. Scope guards (e.g.

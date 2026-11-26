@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from string import Template
 
+import pytest
 from giterator import GitError
 from giterator.testing import Repo
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
@@ -28,11 +29,26 @@ from chimera.commands.review import (
     _viewer_can_push,
     _wire_pr_ref,
     _wire_tracking,
+    SLUG_PROMPT,
+    ReviewResult,
+    _existing_goal,
+    _goal_names,
+    _markers,
+    _slug,
     review,
 )
 from chimera.config import UserError
 from chimera.git import Git, sibling_url
-from tests.cli import Command, action_logs
+from chimera.commands.worktree.add import add
+from chimera.worktrees import ACTORS, worktree_dirs
+from chimera.agents import RunError, Tools
+from tests.cli import Command, HeadlessRun, action_logs, capture_runs, register_other_harness
+
+
+@pytest.fixture(autouse=True)
+def _unnamed(replace: Replacer) -> None:
+    # no model answers unless a test says otherwise, so goals keep their bare pr-<N> name
+    capture_runs(replace, RunError('no model in tests'))
 
 
 def _origin_with_pr(tmpdir: TempDir, delete_branch: bool = True) -> tuple[Repo, str]:
@@ -141,7 +157,7 @@ def test_review_builds_the_goal_tracking_the_pr_and_launches(
     calls = _stub_agent(replace)
     compare(
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
-        expected=worktrees / 'pr-1@agent',
+        expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
     )
     git = Git(repo)
     # both actor branches sit on the verified PR head…
@@ -234,10 +250,12 @@ def test_review_logs_the_goal_refs(tmpdir: TempDir, replace: Replacer) -> None:
     with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1')
     log.check(
+        ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'error': 'no model in tests'}),
         (
             'review: tracking',
             {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'},
         ),
+        ('review: marked', {'branches': ['pr-1/human', 'pr-1/agent'], 'pr': 1}),
         (
             'review: refs',
             {
@@ -259,10 +277,343 @@ def test_review_is_idempotent(tmpdir: TempDir, replace: Replacer) -> None:
     branches, fetch = git.branches(), git('config', '--get-all', 'remote.origin.fetch')
     compare(
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
-        expected=worktrees / 'pr-1@agent',
+        expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
     )
     compare(git.branches(), expected=branches)  # no new branches on a re-run
     compare(git('config', '--get-all', 'remote.origin.fetch'), expected=fetch)  # refspec added once
+
+
+class TestGoalName:
+    def test_a_new_goal_is_named_by_the_small_model(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head, body='Retries were masking a race.'))
+        _stub_agent(replace)
+        runs = capture_runs(replace, 'fix-flaky-tests\n')
+        named: list[tuple[str, str]] = []
+
+        def factory(name: str, goal: str) -> None:
+            named.append((name, goal))
+
+        compare(
+            review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', context=factory),
+            expected=ReviewResult(
+                'pr-1-fix-flaky-tests', 1, worktrees / 'pr-1-fix-flaky-tests@agent'
+            ),
+        )
+        compare(
+            runs,
+            expected=[
+                HeadlessRun(
+                    'claude',
+                    repo,
+                    'review',
+                    SLUG_PROMPT,
+                    'Fix the thing\n\nRetries were masking a race.',
+                    'haiku',
+                    Tools.NONE,
+                    True,
+                    60.0,
+                )
+            ],
+        )
+        assert Git(repo).ref_exists('refs/heads/pr-1-fix-flaky-tests/human')
+        compare(named, expected=[('proj@pr-1-fix-flaky-tests@agent', 'pr-1-fix-flaky-tests')])
+
+    def test_the_spec_harness_names_it(self, tmpdir: TempDir, replace: Replacer) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        register_other_harness(replace)
+        runs = capture_runs(replace, 'fix-the-thing')
+        review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', spec=AgentSpec('other'))
+        compare(
+            runs,
+            expected=[
+                HeadlessRun(
+                    'other',
+                    repo,
+                    'review',
+                    SLUG_PROMPT,
+                    'Fix the thing',
+                    'tiny',
+                    Tools.NONE,
+                    True,
+                    60.0,
+                )
+            ],
+        )
+
+    def test_an_unusable_reply_falls_back_to_the_bare_name(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        capture_runs(replace, 'Sure! How about: fix-the-thing')
+        with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
+            result = review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', launch=False)
+        compare(result, expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'))
+        log.check(
+            (
+                'review: goal',
+                {'goal': 'pr-1', 'named': 'fallback', 'reply': 'Sure! How about: fix-the-thing'},
+            ),
+            (
+                'review: tracking',
+                {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'},
+            ),
+            ('review: marked', {'branches': ['pr-1/human', 'pr-1/agent'], 'pr': 1}),
+            (
+                'review: refs',
+                {
+                    'goal': 'pr-1',
+                    'git': {'before': {}, 'after': {'pr-1/human': head, 'pr-1/agent': head}},
+                    'worktree': str(worktrees / 'pr-1@agent'),
+                },
+            ),
+        )
+
+    def test_a_slow_model_is_given_up_on(self, tmpdir: TempDir, replace: Replacer) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        runs = capture_runs(replace, RunError('claude did not finish within 60s'))
+        worktrees = tmpdir / 'wt'
+        compare(
+            review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', launch=False),
+            expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
+        )
+        compare(
+            runs,
+            expected=[
+                HeadlessRun(
+                    'claude',
+                    repo,
+                    'review',
+                    SLUG_PROMPT,
+                    'Fix the thing',
+                    'haiku',
+                    Tools.NONE,
+                    True,
+                    60.0,
+                )
+            ],
+        )
+
+    def test_an_existing_bare_goal_is_reused_without_asking(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        review(repo, worktrees, 'proj', tmpdir / 'prompts', '1')  # no model: bare pr-1
+        runs = capture_runs(replace, 'fix-the-thing')
+        compare(
+            review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
+            expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
+        )
+        compare(runs, expected=[])
+
+    def test_a_retitled_pr_keeps_its_goal(self, tmpdir: TempDir, replace: Replacer) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        capture_runs(replace, 'fix-the-thing')
+        review(repo, worktrees, 'proj', tmpdir / 'prompts', '1')
+        _stub_meta(replace, _meta(head, title='Rework the whole approach'))
+        runs = capture_runs(replace, 'rework-the-approach')
+        compare(
+            review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
+            expected=ReviewResult('pr-1-fix-the-thing', 1, worktrees / 'pr-1-fix-the-thing@agent'),
+        )
+        compare(runs, expected=[])
+        compare(worktree_dirs(worktrees), expected=[worktrees / 'pr-1-fix-the-thing@agent'])
+
+    def test_dry_previews_the_name_the_real_run_creates(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        capture_runs(replace, 'fix-the-thing')
+        previewed = review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', dry=Dry(True))
+        runs = capture_runs(replace, 'a-different-name')  # a fresh answer would differ
+        compare(review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'), expected=previewed)
+        compare(runs, expected=[])
+        cache = Path(Git(repo)('rev-parse', '--path-format=absolute', '--git-common-dir').strip())
+        assert not (cache / 'chimera' / 'review' / '1').exists()  # consumed by the real run
+
+    def test_a_changed_pr_renames_a_preview(self, tmpdir: TempDir, replace: Replacer) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        capture_runs(replace, 'fix-the-thing')
+        review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', dry=Dry(True))
+        _stub_meta(replace, _meta(head, title='Rework the whole approach'))
+        capture_runs(replace, 'rework-the-approach')
+        compare(
+            review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
+            expected=ReviewResult(
+                'pr-1-rework-the-approach', 1, worktrees / 'pr-1-rework-the-approach@agent'
+            ),
+        )
+
+    def test_a_minted_name_never_adopts_someone_elses_goal(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        git = Git(repo)
+        git('branch', 'pr-1-fix-the-thing/agent', 'main')  # ch goal start: their own work
+        own = git.rev_parse('pr-1-fix-the-thing/agent', short=False)
+        capture_runs(replace, 'fix-the-thing')
+        with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
+            result = review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', launch=False)
+        compare(result, expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'))
+        log.check(
+            ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'taken': 'pr-1-fix-the-thing'}),
+            (
+                'review: tracking',
+                {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'},
+            ),
+            ('review: marked', {'branches': ['pr-1/human', 'pr-1/agent'], 'pr': 1}),
+            (
+                'review: refs',
+                {
+                    'goal': 'pr-1',
+                    'git': {'before': {}, 'after': {'pr-1/human': head, 'pr-1/agent': head}},
+                    'worktree': str(worktrees / 'pr-1@agent'),
+                },
+            ),
+        )
+        compare(git.rev_parse('pr-1-fix-the-thing/agent', short=False), expected=own)
+        compare(_markers(git), expected={'pr-1/human': '1', 'pr-1/agent': '1'})
+
+    def test_an_interrupted_run_is_resumed_and_marked(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        worktrees = tmpdir / 'wt'
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        capture_runs(replace, 'fix-the-thing')
+        review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', dry=Dry(True))  # caches it
+        add(repo, worktrees, goal='pr-1-fix-the-thing', actors=ACTORS, frm=head, fetch=False)
+        runs = capture_runs(replace, 'a-different-name')  # died before marking anything
+        compare(
+            review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
+            expected=ReviewResult('pr-1-fix-the-thing', 1, worktrees / 'pr-1-fix-the-thing@agent'),
+        )
+        compare(runs, expected=[])
+        git = Git(repo)
+        compare(_existing_goal(git, _goal_names(git, worktrees), 1), expected='pr-1-fix-the-thing')
+
+
+def _marked(git_repo: Repo, branch_name: str, number: int) -> None:
+    """
+    Make ``branch_name``, marked as PR ``number``'s the way review marks its branches.
+    """
+    git_repo('branch', branch_name)
+    git_repo('config', f'branch.{branch_name}.chimera-pr', str(number))
+
+
+class TestExistingGoal:
+    def _existing(self, tmpdir: TempDir, git_repo: Repo) -> str | None:
+        git = Git(git_repo.path)
+        return _existing_goal(git, _goal_names(git, tmpdir / 'wt'), 12)
+
+    def test_none(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        assert self._existing(tmpdir, git_repo) is None
+
+    def test_a_bare_branch_counts_by_name(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        git_repo('branch', 'pr-12/human')
+        compare(self._existing(tmpdir, git_repo), expected='pr-12')
+
+    def test_a_bare_worktree_with_no_branch(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        tmpdir.makedir('wt/pr-12@agent')
+        compare(self._existing(tmpdir, git_repo), expected='pr-12')
+
+    def test_a_slugged_goal_marked_for_the_pr(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        _marked(git_repo, 'pr-12-fix-it/agent', 12)
+        compare(self._existing(tmpdir, git_repo), expected='pr-12-fix-it')
+
+    def test_never_someone_elses_goal_sharing_the_prefix(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        git_repo('branch', 'pr-12-followup/agent')  # ch goal start: carries no marker
+        tmpdir.makedir('wt/pr-12-followup@agent')
+        _marked(git_repo, 'pr-12-other/agent', 13)
+        assert self._existing(tmpdir, git_repo) is None
+
+    def test_never_a_longer_number(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        _marked(git_repo, 'pr-123-fix-it/agent', 12)  # marked, but not named for PR 12
+        git_repo('branch', 'pr-123/human')
+        tmpdir.makedir('wt/pr-123@agent')
+        assert self._existing(tmpdir, git_repo) is None
+
+    def test_a_branch_merely_sharing_the_prefix(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        git_repo('branch', 'pr-12')  # no actor: not a goal branch
+        assert self._existing(tmpdir, git_repo) is None
+
+    def test_an_ambiguous_branch_name_still_counts(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        git_repo('tag', 'pr-12/human')  # makes refname:short print heads/pr-12/human
+        git_repo('branch', 'pr-12/human')
+        compare(self._existing(tmpdir, git_repo), expected='pr-12')
+
+    def test_several_take_the_first_loudly(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        _marked(git_repo, 'pr-12-fix-it/agent', 12)
+        git_repo('branch', 'pr-12/human')
+        with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
+            compare(self._existing(tmpdir, git_repo), expected='pr-12')
+        log.check(
+            (
+                'review: several goals for one PR',
+                {'candidates': ['pr-12', 'pr-12-fix-it'], 'goal': 'pr-12'},
+            )
+        )
+
+
+class TestSlug:
+    @pytest.mark.parametrize(
+        'reply, expected',
+        [
+            ('fix-flaky-tests', 'fix-flaky-tests'),
+            ('  `Fix-Flaky-Tests`\n', 'fix-flaky-tests'),
+            ('"add-py314-support"', 'add-py314-support'),
+            ('one-two-three-four', 'one-two-three-four'),
+        ],
+    )
+    def test_accepts(self, reply: str, expected: str) -> None:
+        compare(_slug(reply, 12), expected=expected)
+
+    @pytest.mark.parametrize(
+        'reply',
+        [
+            '',
+            'fix',  # one word
+            'one-two-three-four-five',
+            'extraordinarily-comprehensive-refactor',  # over 30 chars
+            'pr-fix-thing',
+            'fix-12-thing',  # the number is already in the goal
+            'fix_thing',
+            'fix thing',
+            'fix-thing\nbecause reasons',
+            'fix--thing',
+            '-fix-thing',
+        ],
+    )
+    def test_refuses(self, reply: str) -> None:
+        assert _slug(reply, 12) is None
 
 
 def test_review_lands_the_human_branch_in_place(tmpdir: TempDir, replace: Replacer) -> None:
@@ -280,7 +631,7 @@ def test_review_without_launch_stops_after_the_checkout(tmpdir: TempDir, replace
     calls = _stub_agent(replace)
     compare(
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', into=repo, launch=False),
-        expected=worktrees / 'pr-1@agent',
+        expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
     )
     git = Git(repo)
     # the goal stands ready — branches on the PR head, human landed in place — but no agent ran
@@ -784,7 +1135,7 @@ def test_review_dry_wires_nothing(tmpdir: TempDir, replace: Replacer) -> None:
     with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
         compare(
             review(clone, worktrees, 'proj', tmpdir / 'prompts', '1', dry=Dry(True)),
-            expected=worktrees / 'pr-1@agent',
+            expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
         )
     git = Git(clone)
     assert not worktrees.exists()  # no worktree dir
@@ -794,6 +1145,7 @@ def test_review_dry_wires_nothing(tmpdir: TempDir, replace: Replacer) -> None:
         expected=['+refs/heads/*:refs/remotes/origin/*'],
     )
     log.check(  # the tracking decision is read-only and still runs (and logs) under --dry…
+        ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'error': 'no model in tests'}),
         ('review: tracking', {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'}),
     )  # …but nothing mutated, so no 'review: refs' line follows it
 
@@ -816,10 +1168,10 @@ def test_review_cli(tmpdir: TempDir, git_repo: Repo, replace: Replacer, command:
         spec: AgentSpec = AgentSpec(),
         context: Callable[[str, str], Path | None] | None = None,
         dry: Dry = Dry(),
-    ) -> Path:
+    ) -> ReviewResult:
         rendered = context('project@pr-1@agent', 'pr-1') if context is not None else None
         calls.append((project, pr, list(extra), dangerous, into, launch, spec, rendered))
-        return worktrees / 'pr-1@agent'
+        return ReviewResult('pr-1', 1, worktrees / 'pr-1@agent')
 
     replace(target=review, container=main, name='_review', replacement=record)
     expected = Path.cwd() / 'worktrees' / 'pr-1@agent'
@@ -910,12 +1262,45 @@ def _dry_review_cli(tmpdir: TempDir, git_repo: Repo, replace: Replacer, command:
         spec: AgentSpec = AgentSpec(),
         context: Callable[[str, str], Path | None] | None = None,
         dry: Dry = Dry(),
-    ) -> Path:
+    ) -> ReviewResult:
         calls.append(dry)
-        return worktrees / 'pr-1@agent'
+        return ReviewResult('pr-1', 1, worktrees / 'pr-1@agent')
 
     replace(target=review, container=main, name='_review', replacement=record)
     return project, calls
+
+
+def test_review_cli_no_agent_hints_name_the_slugged_goal(
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer, command: Command
+) -> None:
+    _project_dir(tmpdir, git_repo)
+    goal = 'pr-1234-fix-flaky-review-tests'
+    worktree = tmpdir / 'project' / 'worktrees' / f'{goal}@agent'
+    replace(
+        target=review,
+        container=main,
+        name='_review',
+        replacement=lambda *args, **kw: ReviewResult(goal, 1234, worktree),
+    )
+    command.run('review', '1234', '--no-agent').check(
+        output=f'Prepared review of 1234 in {worktree}\n'
+        f'ch agent start -g {goal} launches an agent there; '
+        f'ch review 1234 runs the standard review',
+        logging=action_logs(
+            'review',
+            'chimera.commands.review.review',
+            {
+                'pr': '1234',
+                'dangerous': False,
+                'review_step': None,
+                'no_agent': True,
+                'harness': None,
+                'model': None,
+                'dry': False,
+                'project': None,
+            },
+        ),
+    )
 
 
 def test_review_cli_url_and_number_share_the_context_artifact(

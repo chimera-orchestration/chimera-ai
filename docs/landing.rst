@@ -114,12 +114,19 @@ Reviewing a PR: ``ch review``
 ``ch review <PR-number-or-url>`` works the other direction: it stands a goal
 up *from* a pull request and launches a pre-human review agent on it. The PR
 ref is fetched and verified against what GitHub reports, branches
-``pr-<N>/{human,agent}`` are created from its head, and the agent is
+``<goal>/{human,agent}`` are created from its head, and the agent is
 launched with the project's ``prompts/review.md`` (or a packaged default) —
 always behind a hardcoded guardrail forbidding it to post to the PR:
 publishing an opinion stays your call. Your clean checkout, if you're in
-one, is landed on ``pr-<N>/human`` so you can read the code alongside the
+one, is landed on ``<goal>/human`` so you can read the code alongside the
 agent's review. ``--no-agent`` does the checkout plumbing and stops there.
+
+The goal is named ``pr-<N>-<slug>`` — ``pr-1234-fix-flaky-tests``, say —
+the slug a few words a small model picks from the PR's title and
+description, so a list of review goals says what each one is about. If no
+usable slug comes back the goal is plain ``pr-<N>``. Re-running
+``ch review`` on the same PR always finds the goal it already made, even
+after the PR is retitled.
 
 Any review tool's URL that embeds the repository and PR number works, not
 just GitHub's own.

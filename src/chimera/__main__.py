@@ -113,7 +113,6 @@ from chimera.addresses import Actor, Captain
 from chimera.processes import process_ancestry as _process_ancestry
 from chimera.worktrees import (
     AGENT,
-    SEP,
     require_valid_actor,
     require_valid_goal,
     worktree_path,
@@ -893,15 +892,15 @@ def review(
     sources: tuple[Source, ...] = ()
 
     def _render_context(name: str, goal: str) -> Path | None:
-        # keyed by the session name and goal _review resolves (pr-<N>, even from a URL
-        # argument); the handles are kept so --dry shows the artifact rendered exactly once
+        # keyed by the session name and goal _review resolves (even from a URL argument);
+        # the handles are kept so --dry shows the artifact rendered exactly once
         nonlocal context, sources
         context, sources = _context_file(
             p, name, ROLE_AGENT, _prime(ROLE_AGENT, project=p.name, goal=goal)
         )
         return context
 
-    worktree = _review(
+    result = _review(
         p.repo,
         p.worktrees,
         p.name,
@@ -916,12 +915,12 @@ def review(
         context=_render_context,
         dry=dry_run,
     )
+    worktree = result.worktree
     if no_agent:
-        goal = worktree.name.split(SEP, 1)[0]
         typer.echo(f'{dry_run.verb("Prepared", "Would prepare")} review of {pr} in {worktree}')
         typer.echo(
-            f'ch agent start -g {goal} launches an agent there; '
-            f'ch review {goal.removeprefix("pr-")} runs the standard review'
+            f'ch agent start -g {result.goal} launches an agent there; '
+            f'ch review {result.number} runs the standard review'
         )
     else:
         typer.echo(f'{dry_run.verb("Reviewing", "Would review")} {pr} in {worktree}')
@@ -933,7 +932,7 @@ def review(
                 f'review template ({template}) + guardrail{filled}',
                 _passthrough(ctx),
                 context,
-                str(Actor(p.name, worktree.name.split(SEP, 1)[0], AGENT)),
+                str(Actor(p.name, result.goal, AGENT)),
                 sources=sources,
             )
 
