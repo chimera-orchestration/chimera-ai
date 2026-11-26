@@ -196,6 +196,23 @@ harmless if it *did* execute (a `git log`, a `gh` read). Every launch test once 
 and was correct when written; production moving down one layer silently un-guarded all of them
 and started real sessions.
 
+**Mock `gh`/`claude` precisely, let git pass through — both at `Popen`.** Code that calls
+`gh` or `claude` beside giterator shares one `subprocess.Popen` with git, so a `MockPopen`
+there must say what happens to the commands it wasn't told about (testfixtures 12.5+):
+- the command line is known exactly → `Popen.set_command(cmd, …)` for the mocked one, then
+  `Popen.set_default(behaviour=Passthrough())` so everything else runs for real;
+- it isn't (a rendered prompt, a tempdir in the argv) → `tests.cli.mock_programs(replace,
+  gh=…, claude=…)`: each keyword is a program name and a callable `(argv, **popen_kw) ->
+  PopenBehaviour`, everything else passes through, and `.ran('gh')` gives back the argvs;
+- an exception that only surfaces mid-run (`TimeoutExpired`, Ctrl-C) →
+  `set_command(cmd, raises=Raises(communicate=exc))`; one from `Popen(...)` itself (a missing
+  binary) is still a callable behaviour that raises.
+
+Never a hand-written `subprocess.run` dispatcher with a saved `_real_run`: it stubs the
+wrapper, and throws away `all_calls`. Passed-through commands are recorded in `all_calls`
+too, and still meet `_no_real_harness` — `Passthrough` calls testfixtures' own reference to
+the real `Popen`, which that guard replaces alongside `subprocess.Popen`.
+
 **A stand-in must answer to the name it replaces.** `Replacer.in_module` addresses its target by
 the `__module__`/`__name__` of the object handed to it, so if something already replaced that
 attribute, a later `in_module` resolves to the *stand-in's* defining module and fails with
@@ -225,7 +242,8 @@ fixture, a test that never configures logging inherits whoever ran last, and log
 start depending on test order.
 
 **Never launch a real agent session.** An autouse `_no_real_harness` fixture (`tests/conftest.py`)
-refuses any `Popen` whose argv names a registered harness. Observe a launch with
+refuses any `Popen` whose argv names a registered harness — reached directly or passed through
+a `MockPopen`. Observe a launch with
 `tests.cli.capture_launches`, a registry query with `MockPopen` — never by stubbing a layer of the
 launcher's choosing. This is a guard, not a convention: the env clearing beside it *cannot* help,
 because a spawned session is served by a pooled worker holding the daemon's environment (the user's
@@ -251,7 +269,7 @@ def tmpdir() -> Iterator[TempDir]: ...
   `d.dump(str(project.relative_to(d.path) / 'config.yaml'), …)`
 - `d.write('file.txt', b'data')` returns `Path`; `d.makedir('subdir')` returns `Path`
 - `TempDirectory` is the old deprecated API with str/bytes interface — do NOT use it
-- dep: `testfixtures>=12.3.0` (PyPI)
+- dep: `testfixtures>=12.5.0` (PyPI)
 
 *Writing structured files* — `d.dump(relpath, obj)` serialises by extension (`.yaml`/`.json`;
 `.toml` would need tomlkit, which this project doesn't install), creating parent dirs; never
