@@ -235,7 +235,11 @@ def test_project_checkout_cli_goal(
                     'message': 'goal sync: refs',
                     'git': {
                         'before': {},
-                        'after': {'g/human': agent, 'refs/chimera/synced/g/human': agent},
+                        'after': {
+                            'g/human': agent,
+                            'refs/chimera/synced/g/human': agent,
+                            'refs/chimera/synced/g/human@agent': agent,
+                        },
                     },
                 }
             ],

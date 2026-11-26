@@ -58,7 +58,7 @@ from chimera.commands.goal.merge import merge as _goal_merge
 from chimera.commands.goal.pr import pr as _goal_pr
 from chimera.commands.goal.rename import rename as _goal_rename
 from chimera.commands.goal.start import start as _goal_start
-from chimera.commands.goal.sync import Outcome, SyncResult
+from chimera.commands.goal.sync import Outcome, Proof, SyncResult
 from chimera.commands.goal.sync import sync as _goal_sync
 from chimera.commands.hook.capture import KNOWN_END_KEYS
 from chimera.commands.session.show import show as _session_show
@@ -1555,6 +1555,16 @@ def _sync_line(result: SyncResult) -> str:
             line = f'Appended {result.appended} commit(s) from {target} onto {mover} ({sha})'
         case Outcome.REPOINTED:
             line = f'Repointed {mover} onto {target} ({sha}) — tips already matched exactly'
+        case Outcome.FOLLOWED:
+            held = (
+                f'were all once on {target}'
+                if result.proof is Proof.PRIOR
+                else f'are all patch-identical to ones on {target}'
+            )
+            line = (
+                f"Moved {mover} onto {target} ({sha}) — {mover}'s {result.superseded} "
+                f'commit(s) {held}; old tip in the log'
+            )
         case Outcome.FORCED:
             line = (
                 f'Forced {mover} onto {target} ({sha}) — discarded {result.discarded} '

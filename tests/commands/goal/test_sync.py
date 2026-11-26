@@ -6,7 +6,7 @@ from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 from testfixtures.loguru import LoguruSource
 
 from chimera.__main__ import _sync_line
-from chimera.commands.goal.sync import Outcome, SyncResult, _replay, sync
+from chimera.commands.goal.sync import Outcome, Proof, SyncResult, _replay, sync
 from chimera.git import Git
 from chimera.commands.worktree.add import add
 from chimera.config import UserError
@@ -36,6 +36,10 @@ def _wm(mover: str = 'human') -> str:
     return f'refs/chimera/synced/g/{mover}'
 
 
+def _handed(mover: str = 'human', target: str = 'agent') -> str:
+    return f'refs/chimera/synced/g/{mover}@{target}'
+
+
 def test_materialises_the_mover_at_the_target(tmpdir: TempDir, git_repo: Repo) -> None:
     _goal(tmpdir, git_repo)
     with _refs_log() as log:
@@ -48,7 +52,10 @@ def test_materialises_the_mover_at_the_target(tmpdir: TempDir, git_repo: Repo) -
     log.check(
         (
             'goal sync: refs',
-            {'goal': 'g', 'git': {'before': {}, 'after': {'g/human': tip, _wm(): tip}}},
+            {
+                'goal': 'g',
+                'git': {'before': {}, 'after': {'g/human': tip, _wm(): tip, _handed(): tip}},
+            },
         ),
     )
 
@@ -83,8 +90,8 @@ def test_fast_forwards_a_bare_mover(tmpdir: TempDir, git_repo: Repo) -> None:
             {
                 'goal': 'g',
                 'git': {
-                    'before': {'g/human': old, _wm(): old},
-                    'after': {'g/human': new, _wm(): new},
+                    'before': {'g/human': old, _wm(): old, _handed(): old},
+                    'after': {'g/human': new, _wm(): new, _handed(): new},
                 },
             },
         ),
@@ -296,7 +303,7 @@ def test_diverged_with_no_record_refuses(tmpdir: TempDir, git_repo: Repo) -> Non
 
 def test_force_repoints_a_diverged_mover(tmpdir: TempDir, git_repo: Repo) -> None:
     checkout = _diverged_no_record(tmpdir, git_repo)
-    old = _full(git_repo, 'g/human')
+    old, given = _full(git_repo, 'g/human'), _full(git_repo, _handed())
     with _refs_log() as log:
         result = sync(git_repo.path, 'g', force=True)
     compare(
@@ -315,7 +322,10 @@ def test_force_repoints_a_diverged_mover(tmpdir: TempDir, git_repo: Repo) -> Non
             {
                 'goal': 'g',
                 'discarded': 2,
-                'git': {'before': {'g/human': old}, 'after': {'g/human': tip, _wm(): tip}},
+                'git': {
+                    'before': {'g/human': old, _handed(): given},
+                    'after': {'g/human': tip, _wm(): tip, _handed(): tip},
+                },
             },
         ),
     )
@@ -363,7 +373,8 @@ def test_refuses_to_append_across_merges(tmpdir: TempDir, git_repo: Repo) -> Non
     worktrees = _goal(tmpdir, git_repo)
     agent_wt = worktrees / 'g@agent'
     Repo(agent_wt).commit_content('a1')
-    _squash_human(git_repo, tmpdir)
+    Repo(agent_wt).commit_content('a2')
+    _squash_human(git_repo, tmpdir)  # a real squash: one commit no agent commit is equivalent to
     Repo(git_repo.path).commit_content('mainline')  # main moves on…
     Git(agent_wt)('merge', '-m', 'merge main', 'main')  # …and the agent pulls it in
     with ShouldRaise(
@@ -377,6 +388,407 @@ def test_refuses_to_append_across_merges(tmpdir: TempDir, git_repo: Repo) -> Non
     compare(
         sync(git_repo.path, 'g', force=True).outcome, expected=Outcome.FORCED
     )  # the way through
+
+
+def _human_on_agent(tmpdir: TempDir, git_repo: Repo, *content: str) -> tuple[Path, Path]:
+    """
+    An agent carrying a commit per ``content`` and a human checked out on its tip, synced.
+
+    Returns ``(agent worktree, human checkout)``.
+    """
+    agent_wt = _goal(tmpdir, git_repo) / 'g@agent'
+    for prefix in content:
+        Repo(agent_wt).commit_content(prefix)
+    sync(git_repo.path, 'g')
+    checkout = tmpdir / 'human'
+    Git(git_repo.path)('worktree', 'add', str(checkout), 'g/human')
+    return agent_wt, checkout
+
+
+def _rebase_onto_new_main(git_repo: Repo, agent_wt: Path) -> None:
+    Repo(git_repo.path).commit_content('mainline')
+    Git(agent_wt)('rebase', 'main')
+
+
+def _rewrite_tip(agent_wt: Path) -> None:
+    """
+    Change the agent tip's content, so it is patch-equivalent to nothing the human holds.
+    """
+    (agent_wt / 'rewritten.txt').write_text('changed in the rebase')
+    Git(agent_wt)('add', '-A')
+    Git(agent_wt)('commit', '-q', '--amend', '--no-edit')
+
+
+def _forget(
+    git_repo: Repo, *, watermark: bool = False, handed: bool = False, reflog: bool = False
+) -> None:
+    """
+    Drop evidence of what the human was given, to leave one proof standing alone.
+    """
+    if watermark:
+        Git(git_repo.path)('update-ref', '-d', _wm())
+    if handed:
+        Git(git_repo.path)('update-ref', '-d', _handed())
+    if reflog:
+        Git(git_repo.path)('reflog', 'expire', '--expire=now', '--all')
+
+
+class TestFollow:
+    def test_rebased_target_with_the_mover_holding_only_old_copies(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        _forget(git_repo, handed=True, reflog=True)  # only the patches can prove it
+        old = _full(git_repo, 'g/human')
+        with _refs_log() as log:
+            result = sync(git_repo.path, 'g')
+        tip = _full(git_repo, 'g/agent')
+        compare(
+            result,
+            expected=SyncResult(
+                Outcome.FOLLOWED,
+                'human',
+                'agent',
+                _short(git_repo, 'g/agent'),
+                superseded=2,
+                proof=Proof.EQUIVALENT,
+            ),
+        )
+        compare(_full(git_repo, 'g/human'), expected=tip)
+        compare(Git(checkout)('rev-parse', 'HEAD').strip(), expected=tip)
+        assert not Git(checkout)('status', '--porcelain').strip()
+        log.check(
+            (
+                'goal sync: refs',
+                {
+                    'goal': 'g',
+                    'superseded': 2,
+                    'proof': 'equivalent',
+                    'git': {
+                        'before': {'g/human': old, _wm(): old},
+                        'after': {'g/human': tip, _wm(): tip, _handed(): tip},
+                    },
+                },
+            ),
+        )
+        compare(sync(git_repo.path, 'g').outcome, expected=Outcome.NOOP)
+
+    def test_mover_still_where_the_last_sync_left_it(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, _ = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        _rewrite_tip(agent_wt)  # no copy of a2 survives…
+        _forget(git_repo, reflog=True)  # …nor any reflog: the sync's own record is enough
+        result = sync(git_repo.path, 'g')
+        compare(
+            result,
+            expected=SyncResult(
+                Outcome.FOLLOWED,
+                'human',
+                'agent',
+                _short(git_repo, 'g/agent'),
+                superseded=2,
+                proof=Proof.PRIOR,
+            ),
+        )
+        compare(_full(git_repo, 'g/human'), expected=_full(git_repo, 'g/agent'))
+
+    def test_never_synced_mover_whose_commits_the_target_only_moved(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, _ = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        _forget(git_repo, watermark=True, handed=True)  # as after a goal adopt: no record
+        result = sync(git_repo.path, 'g')
+        compare(
+            result,
+            expected=SyncResult(
+                Outcome.FOLLOWED,
+                'human',
+                'agent',
+                _short(git_repo, 'g/agent'),
+                superseded=2,
+                proof=Proof.PRIOR,
+            ),
+        )
+        compare(_full(git_repo, 'g/human'), expected=_full(git_repo, 'g/agent'))
+
+    def test_never_synced_mover_whose_commit_the_target_rewrote(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, _ = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        _rewrite_tip(agent_wt)
+        _forget(git_repo, watermark=True, handed=True)  # the reflog can't say whose a2 was
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match='no integration record'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_a_commit_the_target_took_and_then_dropped_stays(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1')
+        Repo(checkout).commit_content('h1')
+        sync(git_repo.path, 'g', mover='agent', target='human')  # the agent takes h1…
+        compare(sync(git_repo.path, 'g').outcome, expected=Outcome.NOOP)  # …a sync sees that…
+        Git(agent_wt)('reset', '-q', '--hard', 'HEAD~1')  # …and the agent throws it away
+        Repo(git_repo.path).commit_content('mainline')
+        Git(agent_wt)('merge', '-m', 'merge main', 'main')
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match=r'include 1 merge\(s\)'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+        assert (checkout / 'h1').exists()
+
+    def test_never_synced_mover_whose_target_was_made_unlogged(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, _ = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        # as an adopt in a bare repo: the agent branch's creation was never logged, so where
+        # it started survives only as the old side of its first logged move
+        _forget(git_repo, watermark=True, handed=True, reflog=True)
+        _rebase_onto_new_main(git_repo, agent_wt)
+        result = sync(git_repo.path, 'g')
+        compare(
+            result,
+            expected=SyncResult(
+                Outcome.FOLLOWED,
+                'human',
+                'agent',
+                _short(git_repo, 'g/agent'),
+                superseded=2,
+                proof=Proof.PRIOR,
+            ),
+        )
+
+    def test_a_fast_forward_over_the_movers_own_commit_hands_nothing(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1')
+        given = _full(git_repo, _handed())
+        Repo(checkout).commit_content('h1')
+        sync(git_repo.path, 'g', mover='agent', target='human')  # the agent builds on h1
+        Repo(agent_wt).commit_content('a2')
+        compare(sync(git_repo.path, 'g').outcome, expected=Outcome.FASTFORWARDED)
+        compare(_full(git_repo, _handed()), expected=given)  # h1 was never the agent's to give
+
+    def test_a_repeated_patch_needs_a_copy_of_its_own(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt = _goal(tmpdir, git_repo) / 'g@agent'
+        for state in ('off', 'on', 'off'):
+            Repo(agent_wt).commit_content('flag', content=state)
+        sync(git_repo.path, 'g')
+        checkout = tmpdir / 'human'
+        Git(git_repo.path)('worktree', 'add', str(checkout), 'g/human')
+        Repo(checkout).commit_content('flag', content='on')  # the human's: same patch as before
+        sync(git_repo.path, 'g', mover='agent', target='human')
+        Git(agent_wt)('reset', '-q', '--hard', 'HEAD~1')  # the agent drops it…
+        _rebase_onto_new_main(git_repo, agent_wt)  # …and still carries one off→on
+        _forget(git_repo, watermark=True)
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match='no integration record'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+        compare((checkout / 'flag').read_text(), expected='on')
+
+    def test_a_commit_that_is_not_utf8(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, _ = _human_on_agent(tmpdir, git_repo, 'a1')
+        (agent_wt / 'legacy.txt').write_bytes(b'caf\xe9\n')
+        Git(agent_wt)('add', '-A')
+        Git(agent_wt)('commit', '-qm', 'latin-1')
+        sync(git_repo.path, 'g')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        _forget(git_repo, handed=True, reflog=True)  # so the patches themselves are read
+        result = sync(git_repo.path, 'g')
+        compare(
+            result,
+            expected=SyncResult(
+                Outcome.FOLLOWED,
+                'human',
+                'agent',
+                _short(git_repo, 'g/agent'),
+                superseded=2,
+                proof=Proof.EQUIVALENT,
+            ),
+        )
+
+    def test_a_watermark_from_another_target_proves_nothing(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        Git(git_repo.path)('branch', '--no-track', 'g/reviewer', 'g/agent')
+        reviewer = tmpdir / 'reviewer'
+        Git(git_repo.path)('worktree', 'add', str(reviewer), 'g/reviewer')
+        Repo(reviewer).commit_content('r1')
+        Repo(agent_wt).commit_content('a3')
+        sync(git_repo.path, 'g')  # human at a3, where the reviewer has never been
+        result = sync(git_repo.path, 'g', mover='human', target='reviewer')
+        compare(
+            result,
+            expected=SyncResult(
+                Outcome.APPENDED, 'human', 'reviewer', _short(git_repo, 'g/human'), appended=1
+            ),
+        )
+        assert (checkout / 'a3').exists() and (checkout / 'r1').exists()  # a3 kept, r1 gained
+
+    def test_rewritten_target_still_appends_onto_a_curated_mover(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt = _goal(tmpdir, git_repo) / 'g@agent'
+        Repo(agent_wt).commit_content('a1')
+        Repo(agent_wt).commit_content('a2')
+        checkout = _squash_human(git_repo, tmpdir)
+        _rewrite_tip(agent_wt)  # an amend: the watermark has left the target's history
+        compare(sync(git_repo.path, 'g').outcome, expected=Outcome.APPENDED)
+        compare((checkout / 'rewritten.txt').read_text(), expected='changed in the rebase')
+
+    def test_a_mover_that_dropped_a_commit_is_not_equivalent(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2', 'a3')
+        Git(checkout)('rebase', '--onto', 'HEAD~2', 'HEAD~1')  # curated by removing a2
+        Repo(git_repo.path).commit_content('mainline')
+        Git(agent_wt)('merge', '-m', 'merge main', 'main')
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match=r'the 2 commit\(s\) to append include 1 merge\(s\)'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_refuses_a_mover_held_by_a_bisect(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        Git(checkout)('bisect', 'start', 'HEAD', 'HEAD~2')  # detached, yet still on g/human
+        _rebase_onto_new_main(git_repo, agent_wt)
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match='g/human cannot be moved onto g/agent'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_target_that_merged_main_in(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        Git(checkout)('commit', '-q', '--amend', '-m', 'a2, reworded')  # diverged, same patch
+        Repo(git_repo.path).commit_content('mainline')
+        Git(agent_wt)('merge', '-m', 'merge main', 'main')
+        result = sync(git_repo.path, 'g')
+        compare(
+            result,
+            expected=SyncResult(
+                Outcome.FOLLOWED,
+                'human',
+                'agent',
+                _short(git_repo, 'g/agent'),
+                superseded=1,
+                proof=Proof.EQUIVALENT,
+            ),
+        )
+        compare(_full(git_repo, 'g/human'), expected=_full(git_repo, 'g/agent'))
+
+    def test_bare_mover(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1')
+        Git(git_repo.path)('worktree', 'remove', str(checkout))
+        _rebase_onto_new_main(git_repo, agent_wt)
+        compare(sync(git_repo.path, 'g').outcome, expected=Outcome.FOLLOWED)
+        compare(_full(git_repo, 'g/human'), expected=_full(git_repo, 'g/agent'))
+
+    def test_refuses_a_dirty_mover(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        (checkout / 'scratch.txt').write_text('wip')
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(
+            UserError(
+                f'g/human is checked out with uncommitted changes at {checkout.resolve()} — '
+                f'commit or stash there first'
+            )
+        ):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_refuses_over_a_stranded_cherry_pick(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        with ShouldRaise(GitError, match='empty'):  # already applied: stops, tree clean
+            Git(checkout)('cherry-pick', 'HEAD~1')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(
+            UserError(
+                f'a cherry-pick is already in progress at {checkout.resolve()} — finish or '
+                f'abort it (git cherry-pick --abort), then re-run'
+            )
+        ):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_a_whitespace_edit_is_the_movers_own(self, tmpdir: TempDir, git_repo: Repo) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        (checkout / 'a2').write_text('a2    content')  # git's own patch-id can't see this
+        Git(checkout)('commit', '-qa', '--amend', '--no-edit')
+        Repo(git_repo.path).commit_content('mainline')
+        Git(agent_wt)('merge', '-m', 'merge main', 'main')
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match=r'include 1 merge\(s\)'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_patches_prove_nothing_without_a_watermark(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2', 'a3')
+        Git(checkout)('rebase', '--onto', 'HEAD~2', 'HEAD~1')  # curated by removing a2
+        _rebase_onto_new_main(git_repo, agent_wt)
+        _forget(git_repo, watermark=True)  # nothing left to say what the mover was given
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match='no integration record'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_a_mover_that_took_more_than_the_watermark_is_not_equivalent(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1')
+        Repo(agent_wt).commit_content('a2')
+        Repo(agent_wt).commit_content('a3')
+        Git(checkout)('merge', '--ff-only', 'g/agent')  # by hand: the watermark stays at a1
+        Git(checkout)('rebase', '--onto', 'HEAD~2', 'HEAD~1')  # …then a2 is removed
+        Repo(git_repo.path).commit_content('mainline')
+        Git(agent_wt)('merge', '-m', 'merge main', 'main')
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(UserError, match=r'include 1 merge\(s\)'):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_a_commit_of_the_movers_own_still_refuses(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1', 'a2')
+        Repo(checkout).commit_content('mine')
+        _rebase_onto_new_main(git_repo, agent_wt)
+        _forget(git_repo, watermark=True)
+        old = _full(git_repo, 'g/human')
+        with ShouldRaise(
+            UserError(
+                'g/human has diverged from g/agent with no integration record — '
+                'rebase or cherry-pick by hand, or --force to repoint g/human onto g/agent, '
+                'discarding its own commits'
+            )
+        ):
+            sync(git_repo.path, 'g')
+        compare(_full(git_repo, 'g/human'), expected=old)
+
+    def test_a_merge_of_the_movers_own_is_never_equivalent(
+        self, tmpdir: TempDir, git_repo: Repo
+    ) -> None:
+        agent_wt, checkout = _human_on_agent(tmpdir, git_repo, 'a1')
+        Repo(git_repo.path).commit_content('mainline')
+        Git(checkout)('merge', '-m', 'human merges main', 'main')
+        (checkout / 'resolution.txt').write_text('only in the merge commit')
+        Git(checkout)('add', '-A')
+        Git(checkout)('commit', '-q', '--amend', '--no-edit')
+        Git(agent_wt)('rebase', 'main')
+        _forget(git_repo, watermark=True)
+        with ShouldRaise(UserError, match='no integration record'):
+            sync(git_repo.path, 'g')
 
 
 def test_diverged_append_refuses_a_dirty_checkout(tmpdir: TempDir, git_repo: Repo) -> None:
@@ -761,6 +1173,24 @@ def test_sync_line_renders_each_outcome() -> None:
         expected='Repointed agent onto human (abc123) — tips already matched exactly',
     )
     compare(
+        _sync_line(
+            SyncResult(
+                Outcome.FOLLOWED, 'human', 'agent', 'abc123', superseded=2, proof=Proof.PRIOR
+            )
+        ),
+        expected="Moved human onto agent (abc123) — human's 2 commit(s) were all once on "
+        'agent; old tip in the log',
+    )
+    compare(
+        _sync_line(
+            SyncResult(
+                Outcome.FOLLOWED, 'human', 'agent', 'abc123', superseded=2, proof=Proof.EQUIVALENT
+            )
+        ),
+        expected="Moved human onto agent (abc123) — human's 2 commit(s) are all "
+        'patch-identical to ones on agent; old tip in the log',
+    )
+    compare(
         _sync_line(SyncResult(Outcome.FORCED, 'human', 'agent', 'abc123', discarded=2)),
         expected='Forced human onto agent (abc123) — discarded 2 commit(s), shas in the log',
     )
@@ -831,7 +1261,10 @@ def test_goal_sync_cli(tmpdir: TempDir, git_repo: Repo, command: Command) -> Non
             {
                 'level': 'INFO',
                 'goal': 'g',
-                'git': {'before': {}, 'after': {'g/human': agent, _wm(): agent}},
+                'git': {
+                    'before': {},
+                    'after': {'g/human': agent, _wm(): agent, _handed(): agent},
+                },
                 'message': 'goal sync: refs',
             },
             end,
@@ -858,7 +1291,14 @@ def test_goal_sync_cli_infers_the_omitted_flag(
             {
                 'level': 'INFO',
                 'goal': 'g',
-                'git': {'before': {}, 'after': {'g/reviewer': agent, _wm('reviewer'): agent}},
+                'git': {
+                    'before': {},
+                    'after': {
+                        'g/reviewer': agent,
+                        _wm('reviewer'): agent,
+                        _handed('reviewer'): agent,
+                    },
+                },
                 'message': 'goal sync: refs',
             },
             end,
@@ -911,6 +1351,7 @@ def test_goal_sync_cli_force(tmpdir: TempDir, git_repo: Repo, command: Command) 
     tmpdir.dump('config.yaml', {'kind': 'project', 'repo': str(git_repo.path)})
     _diverged_no_record(tmpdir, git_repo)
     old, tip = _full(git_repo, 'g/human'), _full(git_repo, 'g/agent')
+    given = _full(git_repo, _handed())
     start, end = action_logs(
         'goal sync',
         'chimera.commands.goal.sync.sync',
@@ -925,7 +1366,10 @@ def test_goal_sync_cli_force(tmpdir: TempDir, git_repo: Repo, command: Command) 
                 'level': 'INFO',
                 'goal': 'g',
                 'discarded': 2,
-                'git': {'before': {'g/human': old}, 'after': {'g/human': tip, _wm(): tip}},
+                'git': {
+                    'before': {'g/human': old, _handed(): given},
+                    'after': {'g/human': tip, _wm(): tip, _handed(): tip},
+                },
                 'message': 'goal sync: refs',
             },
             end,

@@ -51,8 +51,14 @@ left it.
 ``--move``/``--to`` generalise the direction: any actor branch can catch up
 to any other. ``--force`` (human-only) resolves a divergence the blunt way —
 repoint your branch onto the agent's tip, discarding your own commits (their
-shas are logged, so they're recoverable) — for when the agent rebased or
-there's nothing worth replaying.
+shas are logged, so they're recoverable) — for when there's nothing worth
+replaying.
+
+An agent that *rebased*, or merged ``main`` in, needs no ``--force`` when
+your branch holds nothing of its own: if your commits are just the copies
+the agent's branch carried before its rebase, ``goal sync`` moves your
+branch onto the agent's tip and says so. A branch with work of yours on
+it — a squash, an edit — is never moved that way.
 
 If you run ``goal sync`` from a clean plain checkout of the project's
 repository, it finishes by checking the synced branch out there — you land
