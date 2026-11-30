@@ -1,14 +1,18 @@
 import os
+import signal
 import subprocess
+import sys
+import time
+from threading import Event, Timer
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import UUID
 
 import pytest
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
-from testfixtures.popen import MockPopen, Raises
+from testfixtures.popen import MockPopen, PopenBehaviour, Raises
 
 from chimera import agents
 from chimera.agents import Agent, AgentSession, RunError, Tools
@@ -16,6 +20,9 @@ from chimera.agents.claude import (
     ENV_FILE_VAR,
     READONLY_TOOLS,
     Claude,
+    _Cancelled,
+    _output,
+    _stop,
     _print_args,
     _session_args,
     _warn_missing_binary,
@@ -281,6 +288,89 @@ def _printed(replace: Replacer, stdout: str = _ENVELOPE) -> MockPopen:
     return Popen
 
 
+def _ready(process: subprocess.Popen[str], ready: Path) -> None:
+    """
+    Wait for a child to touch ``ready``: it has installed its signal handling by then.
+    """
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        assert process.poll() is None, 'the child exited before it was ready'
+        assert time.monotonic() < deadline, 'the child never became ready'
+        time.sleep(0.01)
+
+
+class TestStopRun:
+    def test_asks_first_so_the_harness_can_close_its_session(self, tmpdir: TempDir) -> None:
+        with subprocess.Popen(
+            [sys.executable, '-c', 'import time; time.sleep(5)'], text=True
+        ) as process:
+            _stop(process)
+        compare(process.returncode, expected=-signal.SIGTERM)
+
+    def test_kills_a_process_that_ignores_the_request(self, tmpdir: TempDir) -> None:
+        ready = tmpdir / 'ready'
+        deaf = (
+            'import signal, sys, time, pathlib\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'pathlib.Path(sys.argv[1]).touch()\n'
+            'time.sleep(5)\n'
+        )
+        with subprocess.Popen([sys.executable, '-c', deaf, str(ready)], text=True) as process:
+            _ready(process, ready)
+            _stop(process, grace=0.2)
+        compare(process.returncode, expected=-signal.SIGKILL)
+
+    def test_a_process_with_a_lot_to_say_on_its_way_out_is_not_killed(
+        self, tmpdir: TempDir
+    ) -> None:
+        ready = tmpdir / 'ready'
+        chatty = (
+            'import signal, sys, time, pathlib\n'
+            'def leave(*_):\n'
+            "    sys.stdout.write('x' * 2_000_000)\n"
+            '    sys.stdout.flush()\n'
+            '    sys.exit(0)\n'
+            'signal.signal(signal.SIGTERM, leave)\n'
+            'pathlib.Path(sys.argv[1]).touch()\n'
+            'time.sleep(5)\n'
+        )
+        with subprocess.Popen(
+            [sys.executable, '-c', chatty, str(ready)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as process:
+            _ready(process, ready)
+            _stop(process, grace=3)
+        compare(process.returncode, expected=0)
+
+    def test_a_descendant_holding_the_pipes_does_not_cost_the_whole_grace(
+        self, tmpdir: TempDir
+    ) -> None:
+        ready = tmpdir / 'ready'
+        parent = (
+            'import subprocess, sys, time, pathlib\n'
+            "held = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            'pathlib.Path(sys.argv[1]).write_text(str(held.pid))\n'
+            'time.sleep(30)\n'
+        )
+        with subprocess.Popen(
+            [sys.executable, '-c', parent, str(ready)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as process:
+            _ready(process, ready)
+            try:
+                began = time.monotonic()
+                _stop(process, grace=10)
+                took = time.monotonic() - began
+            finally:
+                os.kill(int(ready.read_text()), signal.SIGKILL)
+        compare(process.returncode, expected=-signal.SIGTERM)
+        assert took < 5, took
+
+
 class TestRun:
     def test_readonly_argv_result_and_log(
         self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
@@ -417,6 +507,137 @@ class TestRun:
         with ShouldRaise(RunError('claude did not finish within 5s')):
             Claude().run(tmpdir.makedir('wt'), 'n', 'p', timeout=5)
         assert Popen.all_calls[0].communicate('', timeout=5) in Popen.all_calls
+
+    def test_a_cancelled_run_is_stopped(
+        self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        worktree = tmpdir.makedir('wt')
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        cancel = Event()
+        Popen.set_default(
+            behaviour=lambda command, stdin: (
+                cancel.set(),
+                PopenBehaviour(raises=Raises(communicate=subprocess.TimeoutExpired(command, 0.1))),
+            )[1]
+        )
+        with ShouldRaise(RunError('claude run was cancelled')):
+            Claude().run(worktree, 'n', 'p', timeout=60, cancel=cancel)
+        assert Popen.all_calls[0].terminate() in Popen.all_calls
+        full_logs.check(
+            {
+                'level': 'WARNING',
+                'message': 'agent: run failed',
+                'run': 'n',
+                'cwd': str(worktree),
+                'cancelled': True,
+            }
+        )
+
+    def test_cancelling_stops_and_reaps_a_real_process(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        cancel = Event()
+        spawned: list[subprocess.Popen[str]] = []
+        real = subprocess.Popen
+
+        def Popen(*args: Any, **kw: Any) -> subprocess.Popen[str]:
+            spawned.append(real(*args, **kw))
+            cancel.set()
+            return spawned[-1]
+
+        Popen.__module__, Popen.__name__ = real.__module__, real.__name__
+        replace.in_module(subprocess.Popen, Popen)
+        with ShouldRaise(_Cancelled()):
+            _output(
+                [sys.executable, '-c', 'import time; time.sleep(5)'], tmpdir.path, '', None, cancel
+            )
+        compare([process.returncode for process in spawned], expected=[-signal.SIGTERM])
+
+    def test_input_is_fed_once_however_many_slices_the_wait_takes(self, tmpdir: TempDir) -> None:
+        slow = 'import sys, time; time.sleep(0.5); sys.stdout.write(sys.stdin.read())'
+        compare(
+            _output([sys.executable, '-c', slow], tmpdir.path, 'the title', None, Event()),
+            expected='the title',
+        )
+
+    def test_an_answer_that_arrives_after_the_cancel_is_not_an_answer(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        cancel = Event()
+        Popen.set_default(
+            behaviour=lambda command, stdin: (
+                cancel.set(),
+                PopenBehaviour(stdout=b'half an ans'),
+            )[1]
+        )
+        with ShouldRaise(_Cancelled()):
+            _output(['claude', '-p'], tmpdir.path, '', None, cancel)
+
+    def test_a_run_cancelled_before_it_starts_spawns_nothing(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        Popen = _printed(replace)
+        cancel = Event()
+        cancel.set()
+        with ShouldRaise(_Cancelled()):
+            _output(['claude', '-p'], tmpdir.path, '', None, cancel)
+        compare(Popen.all_calls, expected=[])
+
+    def test_an_interrupted_run_is_stopped(self, tmpdir: TempDir, replace: Replacer) -> None:
+        spawned: list[subprocess.Popen[str]] = []
+        real = subprocess.Popen
+        interrupt = Timer(0.2, os.kill, (os.getpid(), signal.SIGINT))
+
+        def Popen(*args: Any, **kw: Any) -> subprocess.Popen[str]:
+            spawned.append(real(*args, **kw))
+            # a real signal: only that wakes the wait the run is blocked in
+            interrupt.start()
+            return spawned[-1]
+
+        Popen.__module__, Popen.__name__ = real.__module__, real.__name__
+        replace.in_module(subprocess.Popen, Popen)
+        try:
+            with ShouldRaise(KeyboardInterrupt()):
+                _output(
+                    [sys.executable, '-c', 'import time; time.sleep(5)'],
+                    tmpdir.path,
+                    '',
+                    None,
+                    None,
+                )
+        finally:
+            interrupt.cancel()  # a run that left early must not interrupt the next test
+        compare([process.returncode for process in spawned], expected=[-signal.SIGTERM])
+
+    def test_a_real_nonzero_exit_raises_its_last_stderr_line(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(returncode=2, stderr=b'warming up\nInvalid API key\n')
+        with ShouldRaise(RunError('Invalid API key')):
+            Claude().run(tmpdir.makedir('wt'), 'n', 'p')
+
+    def test_a_cancellable_run_that_is_left_alone_answers(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        Popen = _printed(replace)
+        compare(Claude().run(tmpdir.makedir('wt'), 'n', 'p', cancel=Event()), expected='the report')
+        assert Popen.all_calls[0].terminate() not in Popen.all_calls
+
+    def test_a_cancellable_run_still_times_out(self, tmpdir: TempDir, replace: Replacer) -> None:
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(raises=Raises(communicate=subprocess.TimeoutExpired(['claude'], 0.1)))
+        with ShouldRaise(RunError('claude did not finish within 0.2s')) as raised:
+            Claude().run(tmpdir.makedir('wt'), 'n', 'p', timeout=0.2, cancel=Event())
+        cause = raised.raised.__cause__
+        assert isinstance(cause, subprocess.TimeoutExpired)
+        compare(cause.timeout, expected=0.2)
+        assert Popen.all_calls[0].terminate() in Popen.all_calls
 
     def test_nonzero_exit_logs_stderr_then_raises(
         self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture

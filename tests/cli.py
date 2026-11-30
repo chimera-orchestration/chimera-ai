@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from testfixtures import Command as _Command
@@ -258,6 +259,7 @@ def capture_runs(replace: Replacer, reply: str | Exception = '') -> list[Headles
         tools: Tools = Tools.READONLY,
         timeout: float | None = None,
         strict: bool = False,
+        cancel: Event | None = None,
     ) -> str:
         runs.append(
             HeadlessRun(self.platform, cwd, name, prompt, input, model, tools, strict, timeout)

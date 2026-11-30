@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from threading import Event
 from typing import ClassVar, Protocol
 
 from loguru import logger
@@ -214,6 +215,7 @@ class Agent(ABC):
         tools: Tools = Tools.READONLY,
         timeout: float | None = None,
         strict: bool = False,
+        cancel: Event | None = None,
     ) -> str:
         """Run a one-shot headless session in ``cwd``; block and return its result text.
 
@@ -226,6 +228,8 @@ class Agent(ABC):
         level. ``name`` labels the run in logs — a session address or a chore's own
         label (a headless run may have no session object to carry it). ``timeout`` is in
         seconds; ``None`` blocks until the run finishes.
+        ``cancel`` is for a caller running this beside other work: setting it ends the
+        run promptly — the adapter stops its process — and the call raises.
         Any failure to produce a result raises :class:`RunError`. ``strict`` is for callers
         that ship the text as-is (a commit subject, a PR title): an answer the harness
         can't vouch for is then a failure too, never a best-effort reply.
