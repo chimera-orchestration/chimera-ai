@@ -46,6 +46,15 @@ _PR_FIELDS = (
     'isCrossRepository,maintainerCanModify,state,headRepository,headRepositoryOwner'
 )
 
+# the forms `pr` may take, as every refusal words them
+ACCEPTED = (
+    'a PR number (123 or #123) or a PR URL '
+    '(https://github.com/<owner>/<repo>/pull/123, scheme optional)'
+)
+
+# a github PR page's path; whatever trails the number (/files, /commits/<sha>) is dropped
+_GITHUB_PR = re.compile(r'/(?P<owner>[^/]+)/(?P<repo>[^/]+)/pull/(?P<number>\d+)(?:/|$)')
+
 # gh viewerPermission values that carry push access — what a maintainer-edit push requires.
 _PUSH_PERMISSIONS = frozenset({'ADMIN', 'MAINTAIN', 'WRITE'})
 
@@ -88,7 +97,8 @@ def review(
     context: Callable[[str, str], Path | None] | None = None,
     dry: Dry = Dry(),
 ) -> ReviewResult:
-    """Stand a goal up from pull request ``pr`` (number or URL) and launch a review agent.
+    """
+    Stand a goal up from pull request ``pr`` (:data:`ACCEPTED`) and launch a review agent.
 
     Resolves the PR through ``gh`` (authoritative ``headRefOid``), wires a tracking ref the
     goal's branches can push back to the PR through where possible (see ``_wire_tracking`` —
@@ -304,21 +314,40 @@ def _slug_cache(git: Git, number: int) -> Path:
 
 
 def _pr_argument(git: Git, pr: str, project: str) -> str:
-    """The argument to hand ``gh``: ``pr`` itself, or the number dug out of a review-tool URL.
-
-    ``gh`` understands numbers, branches and github URLs, so those pass straight through
-    (``_check_pr_repo`` still refuses a github URL for a foreign repo). Any other URL —
-    reviewable.io, graphite, … — embeds the same ``owner/repo`` and PR number somewhere in its
-    path, and the project's origin already names the repo: finding the origin's slug in the path
-    and taking the first numeric segment after it recovers the number generically, no per-tool
-    table. A URL that doesn't name the origin's repo is refused up front — stripping its number
-    anyway would silently review a different repo's PR of the same number.
     """
-    if '://' not in pr:
-        return pr  # a number or branch: gh's to interpret
-    host = urlsplit(pr).hostname or ''
+    The one form of ``pr`` handed to ``gh``: a bare number, or a canonical github PR URL.
+
+    ``gh pr view`` reads its argument as a URL only when it carries a scheme, and as a
+    *branch name* otherwise — so a link pasted without one (``github.com/o/r/pull/7``) gets
+    "no pull requests found for branch". Everything a human might type is therefore settled
+    here, before ``gh`` sees it (:data:`ACCEPTED`):
+
+    - ``123`` or ``#123`` → ``123``;
+    - a github URL, with or without ``http(s)://`` or ``www.``, whatever trails the number
+      (``/files``, ``?query``, ``#fragment``) → ``https://<host>/<owner>/<repo>/pull/<n>``.
+      It stays a URL rather than a number so ``gh`` resolves the repo it names and
+      ``_check_pr_repo`` can still refuse a foreign one;
+    - any other URL — reviewable.io, graphite, … — embeds the same ``owner/repo`` and PR
+      number somewhere in its path, and the project's origin already names the repo: finding
+      the origin's slug in the path and taking the first numeric segment after it recovers
+      the number generically, no per-tool table. One that doesn't name the origin's repo is
+      refused — stripping its number anyway would silently review a different repo's PR of
+      the same number.
+
+    Anything else — a branch name included — is refused naming those forms.
+    """
+    text = pr.strip()
+    if (number := text.removeprefix('#')).isascii() and number.isdigit():
+        return number
+    refusal = UserError(f"'{pr}' isn't a pull request — pass {ACCEPTED}.")
+    url = urlsplit(text if '://' in text else f'https://{text}')
+    host = (url.hostname or '').removeprefix('www.')
+    if url.scheme not in ('http', 'https') or '.' not in host:
+        raise refusal
     if host == 'github.com' or host.endswith('.github.com'):
-        return pr
+        if (named := _GITHUB_PR.match(url.path)) is None:
+            raise refusal
+        return f'https://{host}/{named["owner"]}/{named["repo"]}/pull/{named["number"]}'
     try:
         origin = git('remote', 'get-url', 'origin').strip()
     except GitError:
@@ -328,7 +357,7 @@ def _pr_argument(git: Git, pr: str, project: str) -> str:
             f"project '{project}' has no github origin to match {pr} against — "
             f'pass the PR number instead.'
         )
-    if number := _number_after_slug(urlsplit(pr).path, have):
+    if number := _number_after_slug(url.path, have):
         logger.bind(url=pr, number=number).info('review: pr number from url')
         return number
     raise UserError(
@@ -351,7 +380,10 @@ def _number_after_slug(path: str, slug: str) -> str | None:
 
 
 def _pr_metadata(repo: Path, pr: str) -> dict[str, object]:
-    """The PR's metadata from ``gh pr view`` (``pr`` may be a number or a URL)."""
+    """
+    The PR's metadata from ``gh pr view``; ``pr`` is a number or a schemed URL
+    (:func:`_pr_argument`'s output), never raw input.
+    """
     result = subprocess.run(
         ['gh', 'pr', 'view', pr, '--json', _PR_FIELDS],
         cwd=repo,

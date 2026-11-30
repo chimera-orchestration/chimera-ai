@@ -128,8 +128,10 @@ usable slug comes back the goal is plain ``pr-<N>``. Re-running
 ``ch review`` on the same PR always finds the goal it already made, even
 after the PR is retitled.
 
-Any review tool's URL that embeds the repository and PR number works, not
-just GitHub's own.
+The PR can be named by number (``123`` or ``#123``) or by link, pasted
+however it comes: with or without ``https://``, and with whatever trails the
+number (``/files``, a query, a fragment). Any review tool's URL that embeds
+the repository and PR number works, not just GitHub's own.
 
 One step of that prompt is a per-PR judgement call — *how* the diff gets
 gathered and read — so it has its own knob. ``--review`` replaces that step,
