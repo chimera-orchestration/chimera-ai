@@ -198,7 +198,11 @@ and started real sessions.
 
 **Mock `gh`/`claude` precisely, let git pass through — both at `Popen`.** Code that calls
 `gh` or `claude` beside giterator shares one `subprocess.Popen` with git, so a `MockPopen`
-there must say what happens to the commands it wasn't told about (testfixtures 12.5+):
+there must say what happens to the commands it wasn't told about (testfixtures 12.5+).
+One level up first, though: a caller of a headless model chore (`Agent.run`) stubs the
+adapter with `tests.cli.capture_runs` and pins what it *asked for* — the argv a harness
+builds from that is pinned once, in `tests/agents/test_claude.py`, which is where `claude`
+meets a `MockPopen`. At `Popen`:
 - the command line is known exactly → `Popen.set_command(cmd, …)` for the mocked one, then
   `Popen.set_default(behaviour=Passthrough())` so everything else runs for real;
 - it isn't (a rendered prompt, a tempdir in the argv) → `tests.cli.mock_programs(replace,
