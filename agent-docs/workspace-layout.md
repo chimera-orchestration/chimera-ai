@@ -550,6 +550,11 @@ non-human actors:
 
 Only the agent is created up front. The `human` branch (and any ad-hoc `reviewer`/`pr`) is **lazy** — materialised on demand by `ch goal sync`, so a short-lived spike never accrues a dead branch. Naming actors explicitly (`ch worktree add --goal <goal> --actor human --actor agent`) still creates them: `human` gets a bare branch (`git branch --no-track {goal}/human <base>`, checked out where the human likes), every other named actor gets a worktree.
 
+Both modes populate the new work tree through `Git.worktree_add` — the only `worktree add`
+in `src/` (a test pins it) — which asks git for one checkout worker per core unless the user
+has set `checkout.workers` (`git config checkout.workers 1` opts back out). Why, and the
+measurement, sit on `chimera.git.PARALLEL_CHECKOUT`.
+
 `<base>` is the start point for all branches: `--from <ref>` if given, else the most recently committed of local `main` and `origin/main` (NOT whatever the repo currently has checked out); with neither present the add refuses — pass `--from <ref>`. Branches are created with no upstream tracking.
 
 **Ad-hoc mode**: `ch worktree add <branch> <path>` checks `<branch>` out as a plain worktree at

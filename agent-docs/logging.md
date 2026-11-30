@@ -59,7 +59,7 @@ isn't configured). `chimera.git` also injects network timeouts (`GIT_SSH_COMMAND
 connect/keepalive, `GIT_HTTP_LOW_SPEED_*`) unless the user set their own, so a dead transport
 fails in seconds instead of hanging forever. The trace is spew-exempt by construction: it lives
 at DEBUG, below the triage levels, and tests pin their captures to INFO+ so command sequences
-are never asserted.
+are never asserted (`tests/test_git.py` alone reads it — the trace is what it covers).
 
 ## Conventions
 

@@ -191,6 +191,16 @@ def mock_programs(replace: Replacer, **programs: Program) -> ProgramPopen:
     return Popen
 
 
+def hide_host_git_config(replace: Replacer) -> None:
+    """
+    Blind every git subprocess to config the machine supplies, by file or by environment.
+    """
+    replace.in_environ('GIT_CONFIG_GLOBAL', os.devnull)
+    replace.in_environ('GIT_CONFIG_SYSTEM', os.devnull)
+    replace.in_environ('GIT_CONFIG_COUNT', not_there)  # GIT_CONFIG_KEY_<n>/VALUE_<n> pairs
+    replace.in_environ('GIT_CONFIG_PARAMETERS', not_there)  # what `git -c` hands its children
+
+
 def capture_launches(replace: Replacer) -> list[object]:
     """Record every ``claude`` launch as ``(argv, cwd)``, letting other commands run.
 

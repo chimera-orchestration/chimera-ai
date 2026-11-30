@@ -1,9 +1,14 @@
+import re
+import shlex
+from pathlib import Path
+
 import pytest
 from giterator import GitError
 from giterator.testing import Repo
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 from testfixtures.loguru import LoguruSource
 
+import chimera
 from chimera.git import (
     HTTP_TIMEOUTS,
     SSH_COMMAND,
@@ -56,6 +61,45 @@ class TestTrace:
         with _trace() as log:
             Git(git_repo.path)('rev-parse', '--git-dir')
         log.check_empty()
+
+
+class TestWorktreeAdd:
+    def test_checks_out_on_every_core(self, git_repo: Repo, tmpdir: TempDir) -> None:
+        with _trace() as log:
+            Git(git_repo.path).worktree_add('-b', 'wide', str(tmpdir / 'wide'))
+        cwd = {'git_cwd': str(git_repo.path)}
+        log.check(
+            ('git config --get checkout.workers', cwd),
+            (
+                shlex.join(
+                    ('git', '-c', 'checkout.workers=0', 'worktree', 'add', '-b', 'wide')
+                    + (str(tmpdir / 'wide'),)
+                ),
+                cwd,
+            ),
+        )
+        compare(Git(tmpdir / 'wide')('rev-parse', '--abbrev-ref', 'HEAD').strip(), expected='wide')
+
+    def test_the_users_own_worker_count_wins(self, git_repo: Repo, tmpdir: TempDir) -> None:
+        git_repo('config', 'checkout.workers', '2')
+        with _trace() as log:
+            Git(git_repo.path).worktree_add('-b', 'narrow', str(tmpdir / 'narrow'))
+        cwd = {'git_cwd': str(git_repo.path)}
+        log.check(
+            ('git config --get checkout.workers', cwd),
+            (shlex.join(('git', 'worktree', 'add', '-b', 'narrow', str(tmpdir / 'narrow'))), cwd),
+        )
+
+    def test_nothing_else_in_src_adds_a_worktree(self) -> None:
+        src = Path(chimera.__file__).parent
+        compare(
+            sorted(
+                str(path.relative_to(src))
+                for path in src.rglob('*.py')
+                if re.search(r"'worktree',\s*'add'", path.read_text())
+            ),
+            expected=['git.py'],
+        )
 
 
 class TestEnv:
