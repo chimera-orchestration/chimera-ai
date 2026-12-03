@@ -27,17 +27,18 @@ def add(
     frm: str | None = None,
     fetch: bool = True,
 ) -> list[Path]:
-    """Create a worktree: a goal's actor branches (``goal``), or one ad-hoc branch at an
+    """
+    Create a worktree: a goal's actor branches (``goal``), or one ad-hoc branch at an
     explicit path (``branch``+``path``). Exactly one of the two shapes must be given.
 
     Goal mode creates branch ``<goal>/<actor>`` per actor (default just ``agent``) and a
     worktree for each non-human actor under ``worktrees_root``, forcing ``--no-track`` —
     unchanged from before this became one of two modes.
 
-    Ad-hoc mode checks ``branch`` out (existing or new) as a plain worktree at ``path`` — a
-    relative one taken against the caller's cwd, and returned absolute — which must sit outside
-    ``worktrees_root`` — that tree is reserved for the ``<goal>@<actor>`` shape
-    the rest of chimera (doctor's checks in particular) assumes.
+    Ad-hoc mode checks ``branch`` out (local, from a remote, or new) as a plain worktree at
+    ``path`` — a relative one taken against the caller's cwd, and returned absolute — which
+    must sit outside ``worktrees_root``: that tree is reserved for the ``<goal>@<actor>``
+    shape the rest of chimera (doctor's checks in particular) assumes.
     """
     if goal is not None:
         if branch is not None or path is not None:
@@ -91,8 +92,11 @@ def _add_goal(
 
 
 def _checkout(repo: Path, branch: str, path: Path, frm: str | None, fetch: bool) -> Path:
-    """Check ``branch`` out as a plain worktree at ``path`` — as-is if it already exists (with an
-    upstream-tracking fixup, see below), else newly created from ``frm``/:func:`base_ref`.
+    """
+    Check ``branch`` out as a plain worktree at ``path``: as-is if it exists locally (with an
+    upstream-tracking fixup, see below); else created from the remote-tracking branch of the
+    same name, tracking it, when a remote carries one (:func:`_remote_tracking`); else newly
+    created from ``frm``/:func:`base_ref`.
 
     A bare clone's mirrored branches carry none of the ``branch.<name>.remote``/``.merge``
     tracking config a normal clone sets up for free, so plain ``git push``/``pull`` would
@@ -105,17 +109,52 @@ def _checkout(repo: Path, branch: str, path: Path, frm: str | None, fetch: bool)
     _require_commit(git, repo)
     if fetch:
         fetch_origin_or_offline(git)
-    path.parent.mkdir(parents=True, exist_ok=True)
     if git.ref_exists(branch):
+        path.parent.mkdir(parents=True, exist_ok=True)
         git('worktree', 'add', str(path), branch)
         origin_ref = f'origin/{branch}'
         upstream = git('for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
         if not upstream and git.ref_exists(origin_ref):
             git('branch', f'--set-upstream-to={origin_ref}', branch)
-    else:
-        base = _resolve_base(git, repo, frm)
-        git('worktree', 'add', '-b', branch, str(path), base)
+        return path
+    tracking = _remote_tracking(git, branch)
+    start = tracking or _resolve_base(git, repo, frm)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with git.ref_log('worktree add: refs', branch, start=start):
+        if tracking is None:
+            git('worktree', 'add', '-b', branch, str(path), start)
+        else:
+            git('worktree', 'add', '--track', '-b', branch, str(path), tracking)
     return path
+
+
+def _remote_tracking(git: Git, branch: str) -> str | None:
+    """
+    The ``<remote>/<branch>`` a missing local ``branch`` should be created from, if any.
+
+    git's own DWIM rule for ``git switch <branch>``/``git worktree add <path> <branch>``:
+    ``checkout.defaultRemote`` when that remote carries the branch, else the one remote that
+    does. Several carrying it with no default to choose is refused rather than guessed.
+    """
+    carriers = [
+        remote
+        for remote in git('remote').split()
+        if git.ref_exists(f'refs/remotes/{remote}/{branch}')
+    ]
+    if not carriers:
+        return None
+    try:
+        default = git('config', '--get', 'checkout.defaultRemote').strip()
+    except GitError:
+        default = None  # unset
+    if default in carriers:
+        return f'{default}/{branch}'
+    if len(carriers) > 1:
+        raise UserError(
+            f'{branch} is on more than one remote ({", ".join(carriers)}) — pick one with '
+            f'`git config checkout.defaultRemote <remote>`'
+        )
+    return f'{carriers[0]}/{branch}'
 
 
 def _resolve_base(git: Git, repo: Path, frm: str | None) -> str:

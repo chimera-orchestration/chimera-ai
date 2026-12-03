@@ -3,7 +3,8 @@ from pathlib import Path
 
 from giterator import Git
 from giterator.testing import Repo
-from testfixtures import ShouldRaise, TempDir, compare
+from testfixtures import LogCapture, ShouldRaise, TempDir, compare
+from testfixtures.loguru import LoguruSource
 
 from chimera.commands.worktree.add import add
 from chimera.config import UserError
@@ -292,6 +293,154 @@ class TestAdHocMode:
         path = worktrees / 'main@somewhere'
         with ShouldRaise(UserError(f'{path}: use --goal to create a worktree under {worktrees}')):
             add(git_repo.path, worktrees, branch='main', path=path)
+
+
+def _upstream(path: Path, branch: str) -> str:
+    return Git(path)('for-each-ref', '--format=%(upstream:short)', f'refs/heads/{branch}').strip()
+
+
+def _has_ref(path: Path, ref: str) -> bool:
+    return bool(Git(path)('for-each-ref', ref).strip())
+
+
+def _with_feature(repo: Repo, prefix: str) -> str:
+    """
+    Commit onto a ``feature`` branch in ``repo``, leaving ``main`` checked out; return its sha.
+    """
+    repo('checkout', '-q', '-b', 'feature')
+    sha = repo.commit_content(prefix, short=False)
+    repo('checkout', '-q', 'main')
+    return sha
+
+
+def _remote_only_feature(tmpdir: TempDir) -> tuple[Repo, str]:
+    """
+    A clone whose origin carries ``feature``, which the clone has only as ``origin/feature``.
+    """
+    origin = Repo.make(tmpdir / 'origin')
+    origin.commit_content('seed')
+    local = Repo.clone(origin, tmpdir / 'repo')
+    sha = _with_feature(origin, 'remote-feature')
+    local('fetch', '-q', 'origin')
+    assert not _has_ref(local.path, 'refs/heads/feature')
+    return local, sha
+
+
+class TestRemoteBranch:
+    def test_checks_out_a_branch_only_on_origin(self, tmpdir: TempDir) -> None:
+        local, sha = _remote_only_feature(tmpdir)
+        checkout = tmpdir / 'checkout'
+        add(local.path, tmpdir / 'worktrees', branch='feature', path=checkout, fetch=False)
+        compare(_head(checkout), expected=sha)
+        compare(_upstream(local.path, 'feature'), expected='origin/feature')
+
+    def test_finds_a_branch_the_fetch_brings_in(self, tmpdir: TempDir) -> None:
+        origin = Repo.make(tmpdir / 'origin')
+        origin.commit_content('seed')
+        local = Repo.clone(origin, tmpdir / 'repo')
+        sha = _with_feature(origin, 'pushed-after-clone')
+        checkout = tmpdir / 'checkout'
+        add(local.path, tmpdir / 'worktrees', branch='feature', path=checkout)
+        compare(_head(checkout), expected=sha)
+        compare(_upstream(local.path, 'feature'), expected='origin/feature')
+
+    def test_logs_the_branch_it_creates(self, tmpdir: TempDir) -> None:
+        local, sha = _remote_only_feature(tmpdir)
+        with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
+            add(
+                local.path,
+                tmpdir / 'worktrees',
+                branch='feature',
+                path=tmpdir / 'checkout',
+                fetch=False,
+            )
+        log.check(
+            (
+                'worktree add: refs',
+                {'git': {'before': {}, 'after': {'feature': sha}}, 'start': 'origin/feature'},
+            ),
+        )
+
+    def test_a_local_branch_wins_over_origin(self, tmpdir: TempDir) -> None:
+        local, _ = _remote_only_feature(tmpdir)
+        local('branch', '-q', '--no-track', 'feature', 'main')  # local feature, elsewhere
+        expected = _branch(local.path, 'feature')
+        checkout = tmpdir / 'checkout'
+        add(local.path, tmpdir / 'worktrees', branch='feature', path=checkout, fetch=False)
+        compare(_head(checkout), expected=expected)
+
+    def test_a_bare_project_repo(self, tmpdir: TempDir) -> None:
+        origin = Repo.make(tmpdir / 'origin')
+        origin.commit_content('seed')
+        repo = tmpdir / 'proj' / 'repo'
+        Git(tmpdir.path)('clone', '-q', '--bare', str(origin.path), str(repo))
+        bare = Git(repo)
+        bare('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+        sha = _with_feature(origin, 'remote-feature')  # after the clone: origin/feature only
+        checkout = tmpdir / 'checkout'
+        add(repo, tmpdir / 'proj' / 'worktrees', branch='feature', path=checkout)
+        compare(_head(checkout), expected=sha)
+        compare(_upstream(repo, 'feature'), expected='origin/feature')
+
+
+def _two_remotes_with_feature(tmpdir: TempDir) -> tuple[Repo, str, str]:
+    """
+    A clone of ``origin`` that also has an ``upstream`` remote, each carrying its own
+    ``feature``; return the clone and both ``feature`` shas, origin's first.
+    """
+    origin = Repo.make(tmpdir / 'origin')
+    origin.commit_content('seed')
+    upstream = Repo.clone(origin, tmpdir / 'upstream')
+    local = Repo.clone(origin, tmpdir / 'repo')
+    origin_sha = _with_feature(origin, 'origin-feature')
+    upstream_sha = _with_feature(upstream, 'upstream-feature')
+    local('remote', 'add', 'upstream', str(upstream.path))
+    local('fetch', '-q', 'origin')
+    local('fetch', '-q', 'upstream')
+    return local, origin_sha, upstream_sha
+
+
+class TestBranchOnSeveralRemotes:
+    def test_refuses_to_guess(self, tmpdir: TempDir) -> None:
+        local, _, _ = _two_remotes_with_feature(tmpdir)
+        checkout = tmpdir / 'checkout'
+        with ShouldRaise(
+            UserError(
+                'feature is on more than one remote (origin, upstream) — pick one with '
+                '`git config checkout.defaultRemote <remote>`'
+            )
+        ):
+            add(local.path, tmpdir / 'worktrees', branch='feature', path=checkout, fetch=False)
+        assert not _has_ref(local.path, 'refs/heads/feature')
+        assert not checkout.exists()
+
+    def test_follows_checkout_default_remote(self, tmpdir: TempDir) -> None:
+        local, _, upstream_sha = _two_remotes_with_feature(tmpdir)
+        local('config', 'checkout.defaultRemote', 'upstream')
+        checkout = tmpdir / 'checkout'
+        add(local.path, tmpdir / 'worktrees', branch='feature', path=checkout, fetch=False)
+        compare(_head(checkout), expected=upstream_sha)
+        compare(_upstream(local.path, 'feature'), expected='upstream/feature')
+
+    def test_a_default_remote_without_the_branch_still_refuses(self, tmpdir: TempDir) -> None:
+        local, _, _ = _two_remotes_with_feature(tmpdir)
+        local('config', 'checkout.defaultRemote', 'elsewhere')
+        with ShouldRaise(UserError, match='more than one remote'):
+            add(
+                local.path,
+                tmpdir / 'worktrees',
+                branch='feature',
+                path=tmpdir / 'checkout',
+                fetch=False,
+            )
+
+    def test_one_remote_carrying_it_is_unambiguous(self, tmpdir: TempDir) -> None:
+        local, origin_sha, _ = _two_remotes_with_feature(tmpdir)
+        local('update-ref', '-d', 'refs/remotes/upstream/feature')
+        checkout = tmpdir / 'checkout'
+        add(local.path, tmpdir / 'worktrees', branch='feature', path=checkout, fetch=False)
+        compare(_head(checkout), expected=origin_sha)
+        compare(_upstream(local.path, 'feature'), expected='origin/feature')
 
 
 def test_worktree_add_cli(tmpdir: TempDir, git_repo: Repo, command: Command) -> None:

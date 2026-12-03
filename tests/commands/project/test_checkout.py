@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 from giterator import Git
+from giterator.testing import Repo
 from testfixtures import Replacer, ShouldRaise, TempDir, compare
 
 from chimera.commands.goal.sync import Outcome, sync
@@ -60,6 +61,27 @@ def test_checkout_of_an_explicit_new_branch(tmpdir: TempDir, bare_repo: Path) ->
     )
 
 
+def test_checkout_of_a_branch_only_on_origin(tmpdir: TempDir) -> None:
+    origin = Repo.make(tmpdir / 'origin')
+    origin.commit_content('seed')
+    repo = tmpdir / 'proj' / 'repo'
+    Git(tmpdir.path)('clone', '-q', '--bare', str(origin.path), str(repo))
+    Git(repo)('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+    origin('checkout', '-q', '-b', 'feature')  # pushed after the clone: origin/feature only
+    expected = origin.commit_content('remote-feature', short=False)
+    origin('checkout', '-q', 'main')  # else the fetch points origin/HEAD at feature
+    path = tmpdir / 'checkout'
+    compare(
+        checkout(repo, tmpdir / 'proj' / 'worktrees', path, branch='feature'),
+        expected=('feature', path),
+    )
+    compare(Git(path).rev_parse('HEAD', short=False), expected=expected)
+    compare(
+        Git(repo)('for-each-ref', '--format=%(upstream:short)', 'refs/heads/feature').strip(),
+        expected='origin/feature',
+    )
+
+
 def test_checkout_refuses_a_path_under_worktrees(tmpdir: TempDir, bare_repo: Path) -> None:
     worktrees = tmpdir / 'proj' / 'worktrees'
     path = worktrees / 'sneaky'
@@ -88,6 +110,7 @@ def test_project_checkout_cli_branch(
 ) -> None:
     _cli_project(tmpdir, bare_repo, replace)
     path = tmpdir / 'checkout'
+    main = Git(bare_repo).rev_parse('main', short=False)
     command.run('project', 'checkout', str(path), '--branch', 'feature').check(
         output=f'Checked out feature at {path}',
         logging=action_logs(
@@ -100,6 +123,14 @@ def test_project_checkout_cli_branch(
                 'offline': False,
                 'project': None,
             },
+            middle=[
+                {
+                    'level': 'INFO',
+                    'message': 'worktree add: refs',
+                    'git': {'before': {}, 'after': {'feature': main}},
+                    'start': 'main',
+                }
+            ],
         ),
     )
     compare(Git(path)('rev-parse', '--abbrev-ref', 'HEAD').strip(), expected='feature')

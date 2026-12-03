@@ -564,9 +564,16 @@ checkout of `main` next to (not managed by) chimera's goal worktrees.
   `git push`/`pull` would silently need `-u` forever — when `origin/<branch>` exists and no
   upstream is set yet, this wires it up once, repo-wide, so every future worktree of that branch
   inherits it too.
-- **New branch**: created from `<base>` (same resolution as goal mode) with git's normal
-  auto-tracking behaviour — unlike a goal actor branch, it isn't forced `--no-track`, since it
-  isn't meant to be managed by `ch goal sync`.
+- **Remote-only branch** (`origin/<branch>` but no local `<branch>` — a branch pushed after
+  `ch project add`'s clone, picked up by the fetch every add does first): created from the
+  remote-tracking branch with it as upstream, as `git switch <branch>` would. Several remotes
+  carrying it follow git's own rule — `checkout.defaultRemote` when that remote has it, else
+  the one remote that does — and otherwise refuse rather than guess. `<base>`/`--from` play
+  no part. The new ref lands on `worktree add: refs`.
+- **New branch** (on no remote either): created from `<base>` (same resolution as goal mode)
+  with git's normal auto-tracking behaviour — unlike a goal actor branch, it isn't forced
+  `--no-track`, since it isn't meant to be managed by `ch goal sync`. Also logged on
+  `worktree add: refs`.
 
 `ch goal start <goal>` is the high-level orchestrator: it runs `worktree add` then launches the goal's agent (foreground, or background when a `[prompt]` positional is given). `ch goal adopt <branch>` is the same orchestrator for *existing* work: it takes a branch already carrying commits and restructures it into the `{branch}/{human,agent}` pair (renaming `{branch}` to `{branch}/human` — git can't hold `refs/heads/{branch}` beside `refs/heads/{branch}/*`, and the rename carries any checkout's HEAD along — then splitting `{branch}/agent` off that tip), creates the agent worktree, and launches the agent. Unlike `start`, the base is the adopted branch's own tip, not main. It is idempotent: the restructure is skipped once both actor branches exist, and the worktree is reused if already checked out, so a re-run only (re)launches the agent. `ch goal finish <goal>` is the lifecycle name for `worktree rm` — it removes the goal's worktrees and branches. It sweeps **every** actor in the goal's namespace, not just the default human/agent pair: any `{goal}/{actor}` branch and any `{goal}@{actor}` worktree is discovered (see `goal_actors`) and, if the same cleanup rules hold (clean, merged), removed. Every problem is gathered before refusing — agent sessions live in the goal's worktrees (from *any* registered harness: `chimera.commands.agent.live`, pid-verified via `Agent.live`; each reported with its pid/kind/status/start/name, since sessions can be invisible to the registry), dirty worktrees, unmerged branches — so a single refusal names them all; `--force` stops any live sessions first (`ch agent stop`'s machinery — a session that can't be stopped still refuses) as well as discarding unsaved work. `ch project rm --force` never stops or bypasses live sessions. `--dry` (on `worktree rm`/`goal finish`, and `project rm`) runs every discovery and safety check but deletes nothing, reporting what *would* go — pair with `--force` to preview a forced teardown. It shares the real code path (`chimera.dry.Dry` guards each mutation), so the preview can't drift from the actual run.
 
