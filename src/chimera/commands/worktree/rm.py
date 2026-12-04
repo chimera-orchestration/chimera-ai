@@ -2,6 +2,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from loguru import logger
+
 from chimera.agent_env import ai_session
 from chimera.agents import AgentSession
 from chimera.commands.agent import live, stop
@@ -23,10 +25,12 @@ from chimera.worktrees import (
 
 @dataclass(frozen=True)
 class RemoveResult:
-    """What the sweep did: sessions stopped first (``force`` only), then worktrees removed."""
+    """
+    What the sweep did: sessions stopped first, then worktrees removed.
+    """
 
     removed: tuple[Path, ...] = ()  # worktrees swept
-    stopped: tuple[AgentSession, ...] = ()  # live sessions stopped before the sweep (force only)
+    stopped: tuple[AgentSession, ...] = ()  # live sessions stopped before the sweep
 
 
 def remove(
@@ -37,7 +41,8 @@ def remove(
     fetch: bool = True,
     dry: Dry = Dry(),
 ) -> RemoveResult:
-    """Remove the goal's worktrees and branches; refuse on live agents or unsaved work
+    """
+    Remove the goal's worktrees and branches; refuse on busy agents or unsaved work
     unless force.
 
     Every actor in the goal's namespace is swept, not just the default human/agent pair
@@ -46,7 +51,10 @@ def remove(
     or removing a goal that was never fully created — is a safe no-op. Every problem is
     gathered before refusing — agents live in the goal's worktrees (any registered
     harness), dirty worktrees, unmerged branches — so one refusal names them all (see
-    :func:`_refuse_if_unsafe`). ``force`` stops any live session first
+    :func:`_refuse_if_unsafe`). Once every branch has landed and nothing is dirty, an
+    *idle* agent is no reason to refuse — its work is all on the base — so it is stopped
+    and the sweep goes ahead; a busy one may be mid-turn on follow-up work and still
+    refuses. ``force`` stops any live session first
     (:func:`chimera.commands.agent.stop` — SIGTERM and wait, never SIGKILL; a session
     that can't be stopped still refuses, before anything is touched), then discards the
     unsaved work. ``fetch`` (the default) refreshes ``origin`` first so a branch merged
@@ -70,7 +78,11 @@ def remove(
     else:
         if fetch:
             fetch_origin_or_offline(git)
-        _refuse_if_unsafe(git, goal, worktrees, registered, branches, present)
+        if idle := _refuse_if_unsafe(git, goal, worktrees, registered, branches, present):
+            logger.bind(
+                sessions=[f'{s.name} (pid {s.pid})' for sessions in idle.values() for s in sessions]
+            ).info('worktree rm: idle agents on a landed goal')
+            stopped = tuple(s for worktree in idle for s in stop(worktree, dry, idle_only=True))
     sync_refs = _sync_refs(git, goal)  # refs/chimera/synced/<goal>/* `goal sync` watermarks
     refs = tuple(branch(goal, actor) for actor in worktrees)
     removed: list[Path] = []
@@ -111,11 +123,11 @@ def _clear_markers(git: Git, goal: str, dry: Dry) -> None:
 
 def live_problems(worktrees: Iterable[Path]) -> list[str]:
     """One line per live session: the worktree it occupies and how to recognise it."""
-    return [
-        f'an agent is live in {worktree}: {_describe(session)}'
-        for worktree in worktrees
-        for session in live(worktree)
-    ]
+    return [_live_line(worktree, session) for worktree in worktrees for session in live(worktree)]
+
+
+def _live_line(worktree: Path, session: AgentSession) -> str:
+    return f'an agent is live in {worktree}: {_describe(session)}'
 
 
 def refuse_if_agents_running(worktrees: Iterable[Path]) -> None:
@@ -143,13 +155,17 @@ def _refuse_if_unsafe(
     registered: set[Path],
     branches: set[str],
     present: list[Path],
-) -> None:
+) -> dict[Path, list[AgentSession]]:
     """Gather *every* problem — live agents, dirty worktrees, unmerged branches — then
     refuse once, naming them all, so the user never fixes one refusal only to hit the
     next. The hint names only the fixes ``--force`` would actually apply, and is dropped
     entirely for an AI session — the flag is stripped from its tree, and capability a
-    session can't reach is never signposted."""
-    agents = live_problems(present)
+    session can't reach is never signposted.
+
+    With no unsaved work, only a session that isn't idle is a problem; the idle ones are
+    returned, by worktree, for the caller to stop.
+    """
+    sessions = {worktree: found for worktree in present if (found := live(worktree))}
     work: list[str] = []
     base = base_ref(git)
     for actor, worktree in worktrees.items():
@@ -158,8 +174,14 @@ def _refuse_if_unsafe(
         ref = branch(goal, actor)
         if ref in branches and not (base is not None and is_merged(git, ref, base)):
             work.append(f'branch {ref} has unmerged commits')
+    agents = [
+        _live_line(worktree, session)
+        for worktree, found in sessions.items()
+        for session in found
+        if work or not session.idle
+    ]
     if not (agents or work):
-        return
+        return sessions
     joined = '\n  '.join(agents + work)
     fixes = [fix for fix, hit in (('stop the agents', agents), ('discard the work', work)) if hit]
     hint = '' if ai_session(git.path) else f'\nuse --force to {" and ".join(fixes)}'

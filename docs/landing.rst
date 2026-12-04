@@ -204,8 +204,11 @@ touches) remote branches. ``ch goal finish <goal>`` sweeps a goal's branches
 and worktrees *without* landing anything — the exit for work that is merged,
 abandoned, or living on in a PR. It discovers every actor in the goal's
 namespace, not just the standard pair, and applies the same clean-and-merged
-safety checks per branch; ``--force`` (human-only) discards unmerged work
-and skips the live-agent check.
+safety checks per branch. Once every branch has landed and nothing is dirty,
+an agent still sitting idle in the goal is stopped rather than refused — its
+work is all on the base, and finish says what it stopped. A *busy* agent
+still refuses, since it may be mid-turn on follow-up work. ``--force``
+(human-only) discards unmerged work and stops agents whatever their state.
 
 Everything these commands do to a git ref is logged with full before and
 after commit hashes — see :doc:`logging` — so even a forced sweep is

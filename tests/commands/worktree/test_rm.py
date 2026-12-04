@@ -1,5 +1,7 @@
 import os
+import signal
 import subprocess
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -10,7 +12,7 @@ from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 from testfixtures.loguru import LoguruSource
 
 from chimera.agent_env import ai_session
-from chimera.agents import AgentSession
+from chimera.agents import Agent, AgentSession
 from chimera.agents.claude import Claude
 from chimera.commands.worktree import rm as worktree_rm
 from chimera.commands.worktree.add import add
@@ -24,6 +26,24 @@ from tests.cli import Command, action_logs
 def _no_agents(replace: Replacer) -> None:
     # both rm's own gathering and a forced stop() fan out through the registered harnesses
     replace.on_class(Claude.live, lambda self, cwd=None: [])
+
+
+@pytest.fixture
+def sleeper() -> Iterator[int]:
+    out = subprocess.run(  # not our child, so no zombie confuses the exit polling
+        # the sleep's stdout must be redirected, or capture_output's pipe stays open
+        # until it exits and this blocks for the full 60s, returning a dead pid
+        ['bash', '-c', 'sleep 60 >/dev/null 2>&1 & echo $!'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    pid = int(out.stdout)
+    yield pid
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def _goal(tmpdir: TempDir, repo: Repo) -> Path:
@@ -53,7 +73,7 @@ def test_remove_aborts_when_an_agent_is_running(
             AgentSession(
                 id='x',
                 name='sybil@g@agent',
-                status='idle',
+                status='busy',
                 cwd=worktrees / 'g@agent',
                 summary=None,
                 pid=4242,
@@ -68,7 +88,7 @@ def test_remove_aborts_when_an_agent_is_running(
         UserError(
             'refusing to clean up:\n'
             f'  an agent is live in {worktrees / "g@agent"}: '
-            f'pid 4242  interactive  idle  since {since}  sybil@g@agent\n'
+            f'pid 4242  interactive  busy  since {since}  sybil@g@agent\n'
             'use --force to stop the agents'
         )
     ):
@@ -78,32 +98,121 @@ def test_remove_aborts_when_an_agent_is_running(
 
 
 def test_remove_force_stops_the_live_agent(
-    tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    tmpdir: TempDir, git_repo: Repo, replace: Replacer, sleeper: int
 ) -> None:
     worktrees = _goal(tmpdir, git_repo)
-    out = subprocess.run(  # not our child, so no zombie confuses the exit polling
-        # the sleep's stdout must be redirected, or capture_output's pipe stays open
-        # until it exits and this blocks for the full 60s, returning a dead pid
-        ['bash', '-c', 'sleep 60 >/dev/null 2>&1 & echo $!'],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    pid = int(out.stdout)
-    session = AgentSession('x', 'p@g@agent', 'idle', worktrees / 'g@agent', None, pid=pid)
+    Repo(worktrees / 'g@agent').commit_content('work')  # unmerged: only force gets past it
+    session = AgentSession('x', 'p@g@agent', 'busy', worktrees / 'g@agent', None, pid=sleeper)
     replace.on_class(Claude.live, lambda self, cwd=None: [session], name='live')
-    try:
-        result = remove(git_repo.path, worktrees, 'g', force=True)
-    finally:
-        try:
-            os.kill(pid, 9)
-        except ProcessLookupError:
-            pass
-    compare(result, expected=RemoveResult((worktrees / 'g@agent',), stopped=(session,)))
+    compare(
+        remove(git_repo.path, worktrees, 'g', force=True),
+        expected=RemoveResult((worktrees / 'g@agent',), stopped=(session,)),
+    )
     with ShouldRaise(ProcessLookupError):
-        os.kill(pid, 0)
+        os.kill(sleeper, 0)
     tmpdir.compare(path='worktrees', expected=())
     compare(Git(git_repo.path).branches(), expected=['main'])
+
+
+class TestIdleAgentOnALandedGoal:
+    def test_is_stopped_without_force(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer, sleeper: int
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        session = AgentSession('x', 'p@g@agent', 'idle', worktrees / 'g@agent', None, pid=sleeper)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session], name='live')
+        tip = Git(git_repo.path).rev_parse('main', short=False)
+        with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
+            result = remove(git_repo.path, worktrees, 'g')
+        compare(result, expected=RemoveResult((worktrees / 'g@agent',), stopped=(session,)))
+        with ShouldRaise(ProcessLookupError):
+            os.kill(sleeper, 0)
+        tmpdir.compare(path='worktrees', expected=())
+        compare(Git(git_repo.path).branches(), expected=['main'])
+        log.check(
+            (
+                'worktree rm: idle agents on a landed goal',
+                {'sessions': [f'p@g@agent (pid {sleeper})']},
+            ),
+            ('agent stop', {'session': 'p@g@agent', 'pid': sleeper}),
+            (
+                'worktree rm: refs',
+                {'goal': 'g', 'git': {'before': {'g/agent': tip}, 'after': {}}, 'force': False},
+            ),
+        )
+
+    def test_dry_previews_the_stop(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        # us: a signal would be very visible
+        session = AgentSession(
+            'x', 'p@g@agent', 'idle', worktrees / 'g@agent', None, pid=os.getpid()
+        )
+        replace.on_class(Claude.live, lambda self, cwd=None: [session], name='live')
+        compare(
+            remove(git_repo.path, worktrees, 'g', dry=Dry(on=True)),
+            expected=RemoveResult((worktrees / 'g@agent',), stopped=(session,)),
+        )
+        tmpdir.compare(['g@agent'], path='worktrees', recursive=False)  # nothing removed
+        compare(Git(git_repo.path).branches(), expected=['g/agent', 'main'])
+
+    def test_is_left_alone_when_any_agent_is_busy(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer, sleeper: int
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        add(git_repo.path, worktrees, goal='g', actors=('scout',))
+        idle = AgentSession('i', 'idler', 'idle', worktrees / 'g@agent', None, pid=sleeper)
+        busy = AgentSession('b', 'worker', 'busy', worktrees / 'g@scout', None, pid=4242)
+        replace.on_class(
+            Claude.live,
+            lambda self, cwd=None: [s for s in (idle, busy) if s.cwd == cwd],
+            name='live',
+        )
+        # only the busy one blocks a landed goal, so only it is named
+        with ShouldRaise(
+            UserError(
+                'refusing to clean up:\n'
+                f'  an agent is live in {worktrees / "g@scout"}: pid 4242  busy  worker\n'
+                'use --force to stop the agents'
+            )
+        ):
+            remove(git_repo.path, worktrees, 'g')
+        os.kill(sleeper, 0)  # still running
+        compare(Git(git_repo.path).branches(), expected=['g/agent', 'g/scout', 'main'])
+
+    def test_unmerged_work_still_refuses(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer, sleeper: int
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        Repo(worktrees / 'g@agent').commit_content('work')
+        session = AgentSession('x', 'p@g@agent', 'idle', worktrees / 'g@agent', None, pid=sleeper)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session], name='live')
+        with ShouldRaise(
+            UserError(
+                'refusing to clean up:\n'
+                f'  an agent is live in {worktrees / "g@agent"}: pid {sleeper}  idle  p@g@agent\n'
+                '  branch g/agent has unmerged commits\n'
+                'use --force to stop the agents and discard the work'
+            )
+        ):
+            remove(git_repo.path, worktrees, 'g')
+        os.kill(sleeper, 0)  # still running
+        tmpdir.compare(['g@agent'], path='worktrees', recursive=False)
+
+    def test_a_stale_session_neither_blocks_nor_is_signalled(
+        self, tmpdir: TempDir, git_repo: Repo, replace: Replacer
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        corpse = AgentSession(
+            'x', 'p@g@agent', 'busy', worktrees / 'g@agent', None, pid=None, stale='remnant'
+        )
+        replace.on_class(Claude.live, Agent.live, name='live')  # undo _no_agents: real distrust
+        replace.on_class(Claude.reported, lambda self, cwd=None: [corpse])
+        compare(
+            remove(git_repo.path, worktrees, 'g'),
+            expected=RemoveResult((worktrees / 'g@agent',)),
+        )
 
 
 def test_remove_force_refuses_a_session_it_cannot_stop(
@@ -431,6 +540,14 @@ def _rm_refs(cli: str, goal: str, base: str, *, offline: bool = False) -> list[d
     return [start, event, end]
 
 
+def _idle_line(pid: int) -> dict[str, object]:
+    return {
+        'level': 'INFO',
+        'message': 'worktree rm: idle agents on a landed goal',
+        'sessions': [f'p@g@agent (pid {pid})'],
+    }
+
+
 def test_worktree_rm_cli(tmpdir: TempDir, git_repo: Repo, command: Command) -> None:
     project = _project(tmpdir, git_repo)
     command.run('worktree', 'add', '--goal', 'g')
@@ -518,3 +635,50 @@ def test_goal_finish_cli(tmpdir: TempDir, git_repo: Repo, command: Command) -> N
     )
     tmpdir.compare(path='worktrees', expected=())
     compare(Git(git_repo.path).branches(), expected=['main'])
+
+
+def test_goal_finish_cli_stops_an_idle_agent_on_a_landed_goal(
+    tmpdir: TempDir, git_repo: Repo, command: Command, replace: Replacer, sleeper: int
+) -> None:
+    project = _project(tmpdir, git_repo)
+    command.run('worktree', 'add', '--goal', 'g')
+    base = Git(git_repo.path)('rev-parse', 'g/agent').strip()
+    worktree = (project / 'worktrees' / 'g@agent').resolve()
+    session = AgentSession('x', 'p@g@agent', 'idle', worktree, None, pid=sleeper)
+    replace.on_class(Claude.live, lambda self, cwd=None: [session], name='live')
+    start, refs, end = _rm_refs('goal finish', 'g', base, offline=True)
+    stopping = [
+        {**_idle_line(sleeper), 'goal': 'g'},
+        {
+            'level': 'INFO',
+            'goal': 'g',
+            'message': 'agent stop',
+            'session': 'p@g@agent',
+            'pid': sleeper,
+        },
+    ]
+    command.run('goal', 'finish', 'g', '--offline').check(
+        output=f'Stopped p@g@agent (pid {sleeper})\nRemoved {worktree}',
+        logging=[start, *stopping, refs, end],
+    )
+    tmpdir.compare(path='worktrees', expected=())
+
+
+def test_goal_finish_cli_dry_previews_stopping_an_idle_agent(
+    tmpdir: TempDir, git_repo: Repo, command: Command, replace: Replacer
+) -> None:
+    project = _project(tmpdir, git_repo)
+    command.run('worktree', 'add', '--goal', 'g')
+    worktree = (project / 'worktrees' / 'g@agent').resolve()
+    session = AgentSession('x', 'p@g@agent', 'idle', worktree, None, pid=4242)
+    replace.on_class(Claude.live, lambda self, cwd=None: [session], name='live')
+    command.run('goal', 'finish', 'g', '--offline', '--dry').check(
+        output=f'Would stop p@g@agent (pid 4242)\nWould remove {worktree}',
+        logging=action_logs(
+            'goal finish',
+            WR,
+            {'goal': 'g', 'force': False, 'offline': True, 'dry': True, 'project': None},
+            middle=[_idle_line(4242)],
+        ),
+    )
+    tmpdir.compare(['g@agent'], path='worktrees', recursive=False)  # nothing removed
