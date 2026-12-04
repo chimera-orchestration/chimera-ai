@@ -1,5 +1,6 @@
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
@@ -10,9 +11,10 @@ from typer.main import get_command
 from chimera.__main__ import _strip_restricted_commands, _strip_to_role, app
 from chimera.addresses import Address
 from chimera.agent_env import ROLE_AGENT, ROLE_CAPTAIN, ROLE_COMMANDS, ROLE_MANAGER
+from chimera.archive import ArchiveSession
 from chimera.config import ProjectConfig
 from chimera.context import Project, Scope
-from chimera.prime import PRIMES, prime, resolve_role
+from chimera.prime import PRIMES, REDERIVE, prime, replacement, resolve_role
 from tests.cli import Command, action_logs
 
 CITED = re.compile(r'`ch ([^`]+)`')
@@ -171,6 +173,112 @@ class TestPrime:
 
     def test_manager_names_the_project(self) -> None:
         assert 'the manager of the proj project' in prime(ROLE_MANAGER, project='proj')
+
+
+def _lost(native_id: str, started: datetime, ended: datetime | None) -> ArchiveSession:
+    return ArchiveSession(
+        platform='claude',
+        native_id=native_id,
+        status='reconciled',
+        started_at=started,
+        ended_at=ended,
+        address='proj@g@agent',
+    )
+
+
+_FIRST = '86d76ad9-7108-496c-973f-287db5914c67'
+_SECOND = '257bfa8d-d9c8-4fed-b6fb-f38e56ca0022'
+_LOST = [
+    _lost(
+        _FIRST,
+        datetime(2026, 11, 2, 9, 14, 3, tzinfo=timezone.utc),
+        datetime(2026, 11, 2, 17, 2, 11, tzinfo=timezone.utc),
+    ),
+    _lost(_SECOND, datetime(2026, 11, 3, 8, 0, 0, tzinfo=timezone.utc), None),
+]
+_HEAD = """\
+You are a replacement. Earlier sessions held proj@g@agent, but their transcripts are gone,
+so they cannot be resumed and you start without their conversation. Oldest first:
+"""
+_TAIL = """\
+Then write a short summary of what was decided and what was left open into
+`/lycia/proj/knowledge`, so the next replacement does not have to do this again."""
+
+
+def _brief(recoverable: frozenset[str] = frozenset()) -> str:
+    return replacement(
+        ROLE_AGENT, 'proj@g@agent', _LOST, Path('/lycia/proj/knowledge'), recoverable
+    )
+
+
+class TestReplacement:
+    def test_points_at_the_index_that_holds_them(self) -> None:
+        compare(
+            _brief(frozenset({_FIRST, _SECOND})),
+            expected='\n'.join(
+                [
+                    _HEAD,
+                    f'- {_FIRST}: started 2026-11-02 09:14:03 UTC, ended 2026-11-02 17:02:11 UTC',
+                    f'- {_SECOND}: started 2026-11-03 08:00:00 UTC, end not recorded',
+                    '',
+                    'Recover their history before picking up the work: agentsview on this '
+                    'machine still holds it. Read each one by its id with its MCP tools, or '
+                    '`agentsview session get <id> --json` and '
+                    '`agentsview session messages <id> --json`.',
+                    '',
+                    _TAIL,
+                ]
+            ),
+        )
+
+    def test_marks_what_the_index_does_not_hold(self) -> None:
+        compare(
+            _brief(frozenset({_SECOND})),
+            expected='\n'.join(
+                [
+                    _HEAD,
+                    f'- {_FIRST}: started 2026-11-02 09:14:03 UTC, ended 2026-11-02 17:02:11 UTC'
+                    ' (not held by agentsview)',
+                    f'- {_SECOND}: started 2026-11-03 08:00:00 UTC, end not recorded',
+                    '',
+                    'Recover their history before picking up the work: agentsview on this '
+                    'machine still holds it. Read each one by its id with its MCP tools, or '
+                    '`agentsview session get <id> --json` and '
+                    '`agentsview session messages <id> --json`. For those marked as not held, '
+                    "re-derive the state from git: this branch's history, the goal's other "
+                    'branches and any PR opened for it.',
+                    '',
+                    _TAIL,
+                ]
+            ),
+        )
+
+    def test_without_an_index_rederives_from_git(self) -> None:
+        compare(
+            _brief(),
+            expected='\n'.join(
+                [
+                    _HEAD,
+                    f'- {_FIRST}: started 2026-11-02 09:14:03 UTC, ended 2026-11-02 17:02:11 UTC',
+                    f'- {_SECOND}: started 2026-11-03 08:00:00 UTC, end not recorded',
+                    '',
+                    'No session index on this machine holds their history, so re-derive the '
+                    "state from git: this branch's history, the goal's other branches and any "
+                    'PR opened for it.',
+                    '',
+                    _TAIL,
+                ]
+            ),
+        )
+
+    def test_every_role_knows_where_to_rederive_from(self) -> None:
+        compare(set(REDERIVE), expected=set(PRIMES))
+
+    def test_the_agent_prime_alone_still_names_no_index(self) -> None:
+        # pointing an agent at a machine-wide index is only right when it has lost
+        # sessions of its own that the index was found to hold — so only then is it told
+        assert 'agentsview' not in prime(ROLE_AGENT, project='proj', goal='g')
+        assert 'agentsview' in _brief(frozenset({_FIRST}))
 
 
 def _workspace(tmpdir: TempDir, replace: Replacer) -> Path:

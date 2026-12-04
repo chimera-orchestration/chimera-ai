@@ -1,10 +1,13 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 
 from loguru import logger
 
 from chimera.addresses import Actor, Address, Captain, Manager
+from chimera import session_index
 from chimera.agent_env import ai_session
 from chimera.agents import BRANCHED, AgentSession
 from chimera.agents.registry import AGENTS, AgentSpec
@@ -319,33 +322,128 @@ class NothingToResumeError(UserError):
 
     One message shape for every cause, so a reader learns three things in order — what
     was asked for, why nothing answers it, and the command that starts the role over.
-    The pointer is per role: a goal actor restarts with ``agent start``, a chat with
-    ``chat``. Never a by-name resume — see :func:`resume_target` for why that is not a
-    fallback but the failure itself.
+    Never a by-name resume — see :func:`resume_target` for why that is not a fallback but
+    the failure itself.
     """
 
     def __init__(self, address: str, reason: str) -> None:
         super().__init__(
-            f'nothing to resume for {address}: {reason} — start fresh with {fresh(address)}'
+            f'nothing to resume for {address}: {reason} — start fresh with {fresh_start(address)}'
         )
 
 
-def fresh(address: str) -> str:
+def fresh_start(address: str) -> str:
     """
-    The ``ch`` command that starts ``address``'s role over from nothing.
+    The ``ch`` command that starts ``address``'s role over when nothing can be revived.
+
+    The same resume, told it may start fresh: a replacement still gets the brief naming
+    whatever it replaces, which a bare ``agent start`` or ``chat`` would not.
     """
     match Address.parse(address):
         case Actor(project=project, goal=goal):
-            return f'ch agent start -g {goal} -p {project}'
+            return f'ch agent resume --fresh -g {goal} -p {project}'
         case Manager(project=project):
-            return f'ch chat -p {project}'
+            return f'ch chat --resume --fresh -p {project}'
         case Captain():
-            return 'ch chat'
+            return 'ch chat --resume --fresh'
 
 
-def resume_target(cwd: Path, platform: str, address: str) -> str:
+class Case(StrEnum):
     """
-    The archived native session id a resume revives, or :class:`NothingToResumeError`.
+    What a resume finds at an address — the one input to what it does (see :data:`UNASKED`).
+
+    A live session is not among them: the launchers' own guards refuse a second writer
+    before any of this matters, exactly as they always have.
+    """
+
+    RESUME = 'resume'
+    """
+    A recorded session still has its transcript: revive it.
+    """
+
+    RECOVER = 'recover'
+    """
+    Every transcript is gone, but this machine's session index still holds history.
+    """
+
+    LOST = 'lost'
+    """
+    Every transcript is gone, and nothing on this machine can hand the history back.
+    """
+
+    UNSEEN = 'unseen'
+    """
+    Nothing was ever recorded at the address — or there's no workspace to record it.
+    """
+
+
+UNASKED = frozenset({Case.RESUME, Case.RECOVER})
+"""
+The cases a resume acts on without being asked; every other one refuses unless the caller
+passes ``fresh``. This is the dial: a replacement that can read its predecessors' history
+back is worth starting unprompted, one that would start blind is the user's call.
+"""
+
+
+@dataclass(frozen=True)
+class Revival:
+    """
+    What resuming an address will do, and why — decided from the archive and a soft probe.
+
+    ``id`` is the session revived (:attr:`Case.RESUME` only). ``lost`` is every session
+    that held the address but whose transcript is gone, oldest first; ``recoverable`` the
+    ones among them the session index holds. Every case but :attr:`Case.RESUME` starts a
+    fresh session in place of what it couldn't revive.
+    """
+
+    case: Case
+    reason: str
+    id: str | None = None
+    lost: tuple[ArchiveSession, ...] = ()
+    recoverable: frozenset[str] = frozenset()
+
+    @property
+    def fresh(self) -> bool:
+        """
+        Whether this starts a new session rather than reviving one.
+        """
+        return self.id is None
+
+
+def _gone(lost: Sequence[ArchiveSession]) -> str:
+    ids = ', '.join(session.native_id for session in lost)
+    if len(lost) == 1:
+        return f'the transcript of {ids} is gone'
+    return f'the transcripts of {ids} are gone'
+
+
+def _unrecovered(lost: Sequence[ArchiveSession], held: frozenset[str] | None) -> Revival:
+    """
+    The case for an address whose every transcript is gone, given what the index holds.
+    """
+    gone = _gone(lost)
+    if held is None:
+        them = 'it' if len(lost) == 1 else 'them'
+        why = f'{session_index.NAME} is not on the PATH to recover {them} from'
+        return Revival(Case.LOST, f'{gone}, and {why}', lost=tuple(lost))
+    if not held:
+        them = 'it' if len(lost) == 1 else 'none of them'
+        verb = 'does not hold' if len(lost) == 1 else 'holds'
+        return Revival(
+            Case.LOST, f'{gone}, and {session_index.NAME} {verb} {them}', lost=tuple(lost)
+        )
+    found = ', '.join(session.native_id for session in lost if session.native_id in held)
+    return Revival(
+        Case.RECOVER,
+        f'{gone}, but {session_index.NAME} holds {found}',
+        lost=tuple(lost),
+        recoverable=held,
+    )
+
+
+def resume_target(cwd: Path, platform: str, address: str, fresh: bool = False) -> Revival:
+    """
+    What a resume of ``address`` does — or :class:`NothingToResumeError` when it may not.
 
     Takes the **address**, so every launcher that revives something can use it — a goal
     actor's, but equally the captain's or a manager's. ``ch chat --resume`` went by
@@ -361,41 +459,60 @@ def resume_target(cwd: Path, platform: str, address: str) -> str:
     that session's immutable native id is the resume target; the registry name is
     display-only (a rename in the harness's UI must not orphan the session).
 
-    There is no by-name fallback, and there deliberately isn't one to guard: an address
-    that resolves to nothing — no workspace to hold an archive, an address it has never
-    seen, or nothing left whose transcript still exists — is **refused**, naming the
-    cause and the fresh start. ``claude --resume <name>`` was that fallback, and a name
-    claude couldn't match dropped a *headless* resume into its interactive session
-    picker, where it blocked indefinitely with no start hook ever firing — a launch that
-    ``ch ls`` showed alive and that nothing would ever finish. Post-rewrite every session
-    chimera launches in a workspace is archived, so the name has no legitimate job left
-    in a resume; a session chimera never recorded is one it never addressed, and the
-    harness's own tools are the way back into that.
+    There is no by-name fallback, and there deliberately isn't one to guard.
+    ``claude --resume <name>`` was that fallback, and a name claude couldn't match dropped
+    a *headless* resume into its interactive session picker, where it blocked
+    indefinitely with no start hook ever firing — a launch that ``ch ls`` showed alive and
+    that nothing would ever finish. Post-rewrite every session chimera launches in a
+    workspace is archived, so the name has no legitimate job left in a resume.
 
     Sessions whose transcript the harness has pruned are skipped in favour of an older
     one that still has its file: handing claude an id it no longer knows produced a raw
     "No conversation found" traceback, which is the failure this whole design started
-    from. When *every* row is pruned the refusal names the newest one's transcript, so
-    the reader can see exactly what claude retired.
+    from. When *every* row is pruned, what happens turns on whether their history can
+    still be read: the session index is asked (:func:`chimera.session_index.indexed` — a
+    subprocess per session, never a model turn), and a replacement that can recover it is
+    started unasked, while one that would start blind, like an address never recorded at
+    all, refuses unless ``fresh`` (:data:`UNASKED`). The refusal names the cause and the
+    fresh start.
     """
     try:
         workspace = resolve_workspace(cwd)
     except NotInWorkspaceError:
-        raise NothingToResumeError(address, 'no workspace here to hold its archive') from None
-    with archive(workspace) as store:
-        session = store.latest_session_for(None, address=address, platform=platform, resumable=True)
-        if session is None:
-            newest = store.latest_session_for(None, address=address, platform=platform)
-    if session is None:
-        if newest is None:
-            raise NothingToResumeError(address, 'no session recorded')
-        raise NothingToResumeError(
-            address, f'the transcript of its last session is gone ({newest.transcript})'
-        )
-    logger.bind(platform=platform, native_id=session.native_id, address=address).info(
-        'agent resume: archived session'
-    )
-    return session.native_id
+        revival = Revival(Case.UNSEEN, 'no workspace here to hold its archive')
+    else:
+        with archive(workspace) as store:
+            session = store.latest_session_for(
+                None, address=address, platform=platform, resumable=True
+            )
+            recorded = store.sessions(platform=platform, address=address)
+        lost = [row for row in recorded if row.transcript_missing]
+        if session is not None:
+            logger.bind(platform=platform, native_id=session.native_id, address=address).info(
+                'agent resume: archived session'
+            )
+            revival = Revival(
+                Case.RESUME,
+                f'session {session.native_id} still has its transcript',
+                id=session.native_id,
+            )
+        elif not lost:
+            revival = Revival(Case.UNSEEN, 'no session recorded')
+        else:
+            held = session_index.indexed([row.native_id for row in lost])
+            revival = _unrecovered(lost, held)
+            logger.bind(
+                case=str(revival.case),
+                address=address,
+                platform=platform,
+                lost={row.native_id: str(row.transcript) for row in lost},
+                held=None
+                if held is None
+                else [row.native_id for row in lost if row.native_id in held],
+            ).warning('agent resume: every transcript gone')
+    if revival.case in UNASKED or fresh:
+        return revival
+    raise NothingToResumeError(address, revival.reason)
 
 
 def resume(
@@ -408,19 +525,28 @@ def resume(
     context: Path | None = None,
     dry: Dry = Dry(),
     *,
-    id: str,
+    revival: Revival,
 ) -> None:
     """
-    Revive ``spec``'s agent session ``id`` — the archived id :func:`resume_target`
-    resolved — under its canonical ``name`` (see ``Agent.resume``).
+    Do what ``revival`` says (see :func:`resume_target`): revive its session under the
+    canonical ``name`` (see ``Agent.resume``), or start a fresh one in its place.
 
-    Deliberately records no launch. A resume takes nothing new: the address is already on
-    the session's own row and ``record_session`` coalesces it forward, which is why the
-    start hook's resume branch claims nothing either. A launch record written here would
-    simply go unconsumed — and an unconsumed claim is not inert, it waits out its window
-    for whatever cold-starts in the directory next, which is how a passer-by would come
-    to hold this agent's address and take its mail.
+    A revival deliberately records no launch. A resume takes nothing new: the address is
+    already on the session's own row and ``record_session`` coalesces it forward, which is
+    why the start hook's resume branch claims nothing either. A launch record written here
+    would simply go unconsumed — and an unconsumed claim is not inert, it waits out its
+    window for whatever cold-starts in the directory next, which is how a passer-by would
+    come to hold this agent's address and take its mail.
+
+    A **fresh** revival is the exception, because it *is* a cold start: there is nothing to
+    revive, so it launches exactly as :func:`agent` does — launch recorded, so the
+    replacement's own start hook claims the address and its mail. ``context`` then carries
+    the replacement's brief (``chimera.prime.replacement``), and ``prompt``, if any, is
+    delivered after it as the first turn.
     """
+    if revival.id is None:
+        agent(worktree, name, prompt, extra, dangerous, spec, context, dry)
+        return
     refuse_restricted(worktree, spec, extra)
     refuse_occupied(worktree, dry)
     dry(
@@ -430,7 +556,7 @@ def resume(
         prompt,
         extra,
         dangerous,
-        id=id,
+        id=revival.id,
         model=spec.model,
         context=context,
     )

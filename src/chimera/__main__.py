@@ -29,7 +29,16 @@ from chimera.agents import AgentSession
 from chimera.agents.context import Source, assemble, materialize
 from chimera.agents.registry import AGENTS, AgentSpec, resolve_spec
 from chimera.archive import archive
-from chimera.commands.agent import agents, reconcile, resume_target, scope_line, scoped, shown
+from chimera.commands.agent import (
+    Revival,
+    agents,
+    occupants,
+    reconcile,
+    resume_target,
+    scope_line,
+    scoped,
+    shown,
+)
 from chimera.commands.agent import agent as _agent
 from chimera.commands.agent import resume as _resume
 from chimera.commands.agent import stop as _agent_stop
@@ -108,6 +117,7 @@ from chimera.dry import Dry
 from chimera.git import completing
 from chimera.help import command_index, render_json, render_text
 from chimera.prime import prime as _prime
+from chimera.prime import replacement
 from chimera.prime import resolve_role
 from chimera.addresses import Actor, Captain
 from chimera.processes import process_ancestry as _process_ancestry
@@ -258,6 +268,15 @@ ModelOpt = Annotated[
         help="Model for the session (default: config cascade, then the harness's own)",
     ),
 ]
+FreshOpt = Annotated[
+    bool,
+    typer.Option(
+        '--fresh',
+        help='When nothing can be revived, start a replacement briefed on what it replaces '
+        'instead of refusing; never overrides a session that can be revived',
+    ),
+]
+
 LaunchDryOpt = Annotated[
     bool,
     typer.Option(
@@ -515,6 +534,20 @@ def _context_file(
         return None, ()
     rendered = assemble(workspace, project, role, intro)
     return materialize(workspace, name, rendered), rendered.sources
+
+
+def _briefed(intro: str, role: str, address: str, revival: Revival, home: Path) -> str:
+    """
+    ``intro``, with the replacement's brief after it when ``revival`` replaces lost sessions.
+
+    ``home`` is the scope's dir: its ``knowledge/`` is where the brief asks the replacement
+    to leave what it recovers.
+    """
+    if not revival.lost or not revival.fresh:
+        return intro
+    knowledge = (home / 'knowledge').resolve()
+    brief = replacement(role, address, revival.lost, knowledge, revival.recoverable)
+    return f'{intro}\n\n{brief}'
 
 
 def _dry_preview(
@@ -1038,12 +1071,15 @@ def chat(
         bool, typer.Option('--resume', '-r', help="Revive the scope's previous chat session")
     ] = False,
     dangerous: DangerousOpt = False,
+    fresh: FreshOpt = False,
     harness: HarnessOpt = None,
     model: ModelOpt = None,
     dry: LaunchDryOpt = False,
     project: ProjectOpt = None,
     goal: GoalOpt = None,
 ) -> None:
+    if fresh and not resume:
+        raise UserError('--fresh qualifies --resume: a chat without it is already fresh')
     scope = _scope(ctx, project, goal)
     config = workspace_config(scope.workspace)
     # an explicit -g the scope couldn't pin (no project) must still reach the refusal
@@ -1058,6 +1094,9 @@ def chat(
         spec = resolve_spec(harness, model, scope.project.config.agent, config.agent)
         role = ROLE_MANAGER
         intro = _prime(ROLE_MANAGER, project=scope.project.name)
+    revival = resume_target(cwd, spec.agent.platform, name, fresh) if resume else None
+    if revival is not None:
+        intro = _briefed(intro, role, name, revival, cwd)
     # the role's prime leads (identity + golden path, so the session starts knowing the
     # loop instead of pulling `ch prime`), then directives, principles, knowledge index
     rendered = assemble(scope.workspace, scope.project, role, intro)
@@ -1073,11 +1112,18 @@ def chat(
         context,
         resume,
         dry_run,
+        revival,
     )
-    verb = dry_run.verb(
-        'Resumed' if resume else 'Launched', 'Would resume' if resume else 'Would launch'
-    )
-    typer.echo(f'{verb} chat {name} in {cwd}')
+    if revival is not None and revival.fresh:
+        verb = dry_run.verb('Started', 'Would start')
+        typer.echo(f'{verb} a fresh chat {name} in {cwd}: {revival.reason}')
+    else:
+        verb = dry_run.verb(
+            'Resumed' if resume else 'Launched', 'Would resume' if resume else 'Would launch'
+        )
+        typer.echo(f'{verb} chat {name} in {cwd}')
+    if dry and revival is not None:
+        typer.echo(f'case: {revival.case} — {revival.reason}')
     if note is not None:
         typer.echo(note)
     if dry:
@@ -1697,6 +1743,7 @@ def agent_resume(
     goal: GoalOpt = None,
     actor: ActorOpt = None,
     dangerous: DangerousOpt = False,
+    fresh: FreshOpt = False,
     harness: HarnessOpt = None,
     model: ModelOpt = None,
     dry: LaunchDryOpt = False,
@@ -1710,14 +1757,33 @@ def agent_resume(
     name = str(Actor(p.name, g, actor))
     dry_run = Dry(dry)
     spec = _spec(p, harness, model)
-    context, sources = _context_file(
-        p, name, ROLE_AGENT, _prime(ROLE_AGENT, project=p.name, goal=g)
+    revival = resume_target(Path.cwd(), spec.agent.platform, name, fresh)
+    intro = _briefed(_prime(ROLE_AGENT, project=p.name, goal=g), ROLE_AGENT, name, revival, p.dir)
+    context, sources = _context_file(p, name, ROLE_AGENT, intro)
+    _resume(
+        worktree,
+        name,
+        prompt,
+        _passthrough(ctx),
+        dangerous,
+        spec,
+        context,
+        dry_run,
+        revival=revival,
     )
-    native = resume_target(Path.cwd(), spec.agent.platform, name)
-    _resume(worktree, name, prompt, _passthrough(ctx), dangerous, spec, context, dry_run, id=native)
-    typer.echo(f'{dry_run.verb("Resumed", "Would resume")} agent in {worktree}')
+    if revival.fresh:
+        verb = dry_run.verb('Started', 'Would start')
+        typer.echo(f'{verb} a fresh agent in {worktree}: {revival.reason}')
+    else:
+        typer.echo(f'{dry_run.verb("Resumed", "Would resume")} agent in {worktree}')
     if dry:
-        typer.echo(f'session: {native}')
+        typer.echo(f'case: {revival.case} — {revival.reason}')
+        if worktree.is_dir() and (running := occupants(worktree)):
+            ids = ', '.join(f'{s.id} ({s.status})' for s in running)
+            typer.echo(
+                f'note: an agent is already live in {worktree}: {ids} — a real resume would '
+                'refuse: attach or stop it'
+            )
         _dry_preview(spec, prompt, _passthrough(ctx), context, name, sources=sources)
 
 

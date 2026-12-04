@@ -31,7 +31,8 @@ Chat: the captain and managers
 A chat deliberately sits *alongside* whatever else is running in the same
 place, but a scope only gets one live chat at a time — starting a second
 points you at the first instead. ``--resume``/``-r`` revives the scope's
-previous, exited chat with its history intact.
+previous, exited chat with its history intact — or, when that history is gone,
+decides as ``ch agent resume`` does (below), ``--fresh`` included.
 
 There is no goal-level chat: a goal already has its agent. Asking for one
 (running ``ch chat`` inside a goal worktree, or passing ``-g``) refuses,
@@ -69,11 +70,18 @@ Each goal's agent is a session Chimera can find again by name:
   worktree.
 * ``ch agent resume -g <goal>`` — revive the goal's exited session, history
   intact. Chimera knows the worktree, so this works from anywhere — just
-  name the project with ``-p`` when you're not standing in it. When there is
-  nothing to revive — the harness has pruned the session's transcript, or no
-  session was ever recorded for the goal — it refuses, says why, and names
-  the fresh start (``ch agent start -g <goal>``); it never guesses at a
-  session by name. ``ch session show`` marks a pruned transcript as gone.
+  name the project with ``-p`` when you're not standing in it. It never
+  guesses at a session by name. If the harness's retention has deleted the
+  transcripts of every session the goal's agent has had, and this machine's
+  session index (agentsview) still has them, a fresh agent starts at the same
+  address instead and ``ch`` says so: its context lists the sessions it
+  replaces with their start and end times, points it at the index to read them
+  back, and asks it to leave a summary in the project's ``knowledge/``. Any
+  prompt you passed follows that context. When nothing holds them — or no
+  session was ever recorded — it refuses and says why; pass ``--fresh`` to
+  start a replacement anyway, told to work from git and the goal's branches.
+  ``--dry`` names the case it found. ``ch session show`` marks a pruned
+  transcript as gone.
 * ``ch agent stop -g <goal>`` — stop the live session cleanly (a polite
   signal and a wait — never a hard kill; a session that won't die is
   reported for you to inspect, and a goal with no worktree is an error, so a

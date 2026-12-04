@@ -13,7 +13,13 @@ agent's — so a session starts already knowing the loop instead of guessing to 
 would contradict its read-only wall. Every template ends by signposting ``ch help``.
 """
 
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+
+from chimera import session_index
 from chimera.agent_env import ROLE_AGENT, ROLE_CAPTAIN, ROLE_MANAGER
+from chimera.archive import ArchiveSession
 from chimera.context import Scope
 
 CAPTAIN_PRIME = """\
@@ -116,6 +122,83 @@ PRIMES: dict[str, str] = {
     ROLE_MANAGER: MANAGER_PRIME,
     ROLE_AGENT: AGENT_PRIME,
 }
+
+
+REPLACEMENT = """\
+You are a replacement. Earlier sessions held {address}, but their transcripts are gone,
+so they cannot be resumed and you start without their conversation. Oldest first:
+
+{sessions}
+
+{recovery}
+
+Then write a short summary of what was decided and what was left open into
+`{knowledge}`, so the next replacement does not have to do this again."""
+
+REDERIVE: dict[str, str] = {
+    ROLE_CAPTAIN: 'git and the workspace itself: its projects, their goals and branches, '
+    'and any open PRs',
+    ROLE_MANAGER: "git: the project's goal branches and any open PRs",
+    ROLE_AGENT: "git: this branch's history, the goal's other branches and any PR opened for it",
+}
+"""
+Where each role's state lives when no session index can hand its history back.
+"""
+
+
+def _when(at: datetime) -> str:
+    return f'{at:%Y-%m-%d %H:%M:%S %Z}'
+
+
+def _recovery(role: str, lost: Sequence[ArchiveSession], recoverable: frozenset[str]) -> str:
+    """
+    Where the replacement gets the history back from: the index for what it holds, git
+    for the rest.
+    """
+    rederive = REDERIVE[role]
+    if not recoverable:
+        return (
+            f'No session index on this machine holds their history, so re-derive the state '
+            f'from {rederive}.'
+        )
+    text = (
+        f'Recover their history before picking up the work: {session_index.NAME} on this '
+        f'machine still holds it. Read each one by its id with {session_index.HOW}.'
+    )
+    if any(session.native_id not in recoverable for session in lost):
+        text += f' For those marked as not held, re-derive the state from {rederive}.'
+    return text
+
+
+def replacement(
+    role: str,
+    address: str,
+    lost: Sequence[ArchiveSession],
+    knowledge: Path,
+    recoverable: frozenset[str] = frozenset(),
+) -> str:
+    """
+    The brief a fresh session gets when every session at ``address`` lost its transcript.
+
+    Appended to the role's prime, so the replacement knows what it is before it starts:
+    which sessions it replaces (oldest first, by native id, with the archive's start and
+    end), where their history can still be read — ``recoverable`` names those this
+    machine's session index holds (:mod:`chimera.session_index`), and git stands in for
+    the rest — and that what it recovers belongs in ``knowledge``, so the next
+    replacement starts from there.
+    """
+    lines = []
+    for session in lost:
+        end = f'ended {_when(session.ended_at)}' if session.ended_at else 'end not recorded'
+        missing = recoverable and session.native_id not in recoverable
+        mark = f' (not held by {session_index.NAME})' if missing else ''
+        lines.append(f'- {session.native_id}: started {_when(session.started_at)}, {end}{mark}')
+    return REPLACEMENT.format(
+        address=address,
+        sessions='\n'.join(lines),
+        recovery=_recovery(role, lost, recoverable),
+        knowledge=knowledge,
+    )
 
 
 def resolve_role(env_role: str | None, scope: Scope) -> str:

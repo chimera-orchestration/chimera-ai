@@ -5,7 +5,7 @@ from loguru import logger
 
 from chimera.addresses import Manager
 from chimera.agents.registry import AgentSpec
-from chimera.commands.agent import record_launch, refuse_restricted, resume_target
+from chimera.commands.agent import Revival, record_launch, refuse_restricted, resume_target
 from chimera.config import UserError
 from chimera.context import Scope
 from chimera.dry import Dry
@@ -58,6 +58,7 @@ def chat(
     context: Path | None = None,
     resume: bool = False,
     dry: Dry = Dry(),
+    revival: Revival | None = None,
 ) -> str | None:
     """Launch (or with ``resume`` revive) the chat session ``name`` in ``cwd``.
 
@@ -69,16 +70,22 @@ def chat(
     mutates nothing, and the scope's chat being live is its normal state, so refusing
     would make the preview unreachable exactly when it's wanted (the other launchers'
     liveness checks live inside the launch the ``dry`` switch already skips).
+
+    A resume does what ``revival`` says, resolving it through the archive when the caller
+    hasn't — the caller rendering the context must, since a revival that replaces lost
+    sessions wants their brief in it. Replacing launches a new chat instead, recording the
+    launch so it claims the address.
     """
     refuse_restricted(cwd, spec, extra)
     live = any(session.name == name for session in spec.agent.live())
     if live and not dry.on:
         raise ChatAlreadyLiveError(name)
-    if resume:
+    if resume and revival is None:
         # resolved through the archive, as `agent resume` is: the registry's name is
         # mutable and, across the address grammar change, was not even the name the
         # session had been launched under — and nothing to revive refuses (see resume_target)
-        id = resume_target(cwd, spec.agent.platform, name)
+        revival = resume_target(cwd, spec.agent.platform, name)
+    if revival is not None and revival.id is not None:
         dry(
             spec.agent.resume,
             cwd,
@@ -86,7 +93,7 @@ def chat(
             prompt,
             extra,
             dangerous,
-            id=id,
+            id=revival.id,
             model=spec.model,
             context=context,
         )

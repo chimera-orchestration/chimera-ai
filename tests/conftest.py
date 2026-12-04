@@ -15,6 +15,7 @@ from chimera.__main__ import app
 from chimera.agents.registry import AGENTS
 from chimera.archive import Archive
 from chimera.identity import current_session
+from chimera import session_index
 from chimera.commands.init import init
 from tests.cli import Command, Run, full_capture, hide_host_git_config
 
@@ -75,14 +76,19 @@ def _no_host_lookups(replace: Replacer) -> None:
     after the push, because the rule lived in prose and in a stub local to whichever file had
     last been bitten by it.
 
-    A registered harness is the one name the suite has decided about — :func:`_harness_stubs`
-    puts it on the PATH — so it passes through to the real lookup. Every other name raises
-    here, at the call, naming what to do instead: a test that means to decide the answer
-    replaces ``shutil.which`` itself, as the ``fblog``/``brew`` tests do.
+    Two answers the suite has decided. A registered harness is on the PATH —
+    :func:`_harness_stubs` puts it there — so it passes through to the real lookup. The
+    session index (:mod:`chimera.session_index`) is absent: every resume of a session whose
+    transcript is gone asks for it, and the developer's machine usually has one while CI
+    never does. Every other name raises here, at the call, naming what to do instead: a
+    test that means to decide the answer replaces ``shutil.which`` itself, as the
+    ``fblog``/``brew`` and session-index tests do.
     """
     real = shutil.which
 
     def guarded(cmd: Any, *rest: Any, **kw: Any) -> Any:
+        if str(cmd) == session_index.BINARY:
+            return None
         if str(cmd) not in AGENTS:
             raise AssertionError(
                 f'a test asked the machine what it has installed: shutil.which({cmd!r})\n'

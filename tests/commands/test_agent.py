@@ -1,5 +1,7 @@
 import inspect
+import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
+from testfixtures.popen import PopenBehaviour
 
 from chimera import __main__ as chimera_main
 from chimera.addresses import Actor
@@ -19,10 +22,13 @@ from chimera.agents.claude import Claude
 from chimera.agents.registry import AGENTS, AgentSpec
 from chimera.archive import Archive, ArchiveSession, Event
 from chimera.commands.agent import (
+    UNASKED,
+    Case,
     NothingToResumeError,
+    Revival,
     agent,
     agents,
-    fresh,
+    fresh_start,
     in_goal,
     live,
     occupants,
@@ -40,7 +46,8 @@ from chimera.agent_env import ROLE_AGENT
 from chimera.config import ProjectConfig, UserError
 from chimera.context import Project, Scope
 from chimera.dry import Dry
-from chimera.prime import prime
+from chimera import session_index
+from chimera.prime import prime, replacement
 from tests.cli import (
     Command,
     action_logs,
@@ -50,6 +57,7 @@ from tests.cli import (
     full_capture,
     launched,
     launching,
+    mock_programs,
     SESSION_ID,
     sources_lines,
 )
@@ -180,13 +188,15 @@ RESUMED = '11111111-2222-3333-4444-555555555555'
 The archived native id a resume revives by — the only handle a resume ever takes.
 """
 
+REVIVE = Revival(Case.RESUME, f'session {RESUMED} still has its transcript', id=RESUMED)
+
 
 def test_resume_runs_claude_resume_in_the_foreground_by_default(
     tmpdir: TempDir, replace: Replacer
 ) -> None:
     worktree = tmpdir.makedir('wt')
     calls = _stub(replace)
-    resume(worktree, 'proj@goal@agent', id=RESUMED)
+    resume(worktree, 'proj@goal@agent', revival=REVIVE)
     # by id, re-asserting the canonical name; no bypass flag unless dangerous
     expected = ['claude', '--resume', RESUMED, '--name', 'proj@goal@agent']
     compare(calls, expected=[(expected, worktree)])
@@ -203,7 +213,7 @@ def test_resume_records_no_launch_for_a_passer_by_to_claim(
     replace.in_environ('CHIMERA_WORKSPACE', str(ws))
     worktree = tmpdir.makedir('ws/proj/worktrees/g@agent')
     _stub(replace)
-    resume(worktree, 'proj@g@agent', id=RESUMED)
+    resume(worktree, 'proj@g@agent', revival=REVIVE)
     with Archive.open(ws / 'state' / 'archive.db') as store:
         assert store.claim_launch('claude', worktree, now=datetime.now(timezone.utc)) is None
 
@@ -211,7 +221,7 @@ def test_resume_records_no_launch_for_a_passer_by_to_claim(
 def test_resume_makes_bypass_reachable_when_dangerous(tmpdir: TempDir, replace: Replacer) -> None:
     worktree = tmpdir.makedir('wt')
     calls = _stub(replace)
-    resume(worktree, 'proj@goal@agent', dangerous=True, id=RESUMED)
+    resume(worktree, 'proj@goal@agent', dangerous=True, revival=REVIVE)
     expected = [
         'claude',
         '--resume',
@@ -228,7 +238,7 @@ def test_resume_runs_in_the_background_when_given_a_prompt(
 ) -> None:
     worktree = tmpdir.makedir('wt')
     calls = _stub(replace)
-    resume(worktree, 'proj@goal@agent', 'carry on', id=RESUMED)
+    resume(worktree, 'proj@goal@agent', 'carry on', revival=REVIVE)
     expected = ['claude', '--bg', '--resume', RESUMED, '--name', 'proj@goal@agent', 'carry on']
     compare(calls, expected=[(expected, worktree)])
 
@@ -236,7 +246,7 @@ def test_resume_runs_in_the_background_when_given_a_prompt(
 def test_resume_passes_extra_flags_through(tmpdir: TempDir, replace: Replacer) -> None:
     worktree = tmpdir.makedir('wt')
     calls = _stub(replace)
-    resume(worktree, 'proj@goal@agent', extra=['--dangerously-skip-permissions'], id=RESUMED)
+    resume(worktree, 'proj@goal@agent', extra=['--dangerously-skip-permissions'], revival=REVIVE)
     expected = [
         'claude',
         '--resume',
@@ -254,13 +264,13 @@ def test_resume_refuses_when_a_session_is_live(tmpdir: TempDir, replace: Replace
     with ShouldRaise(
         RuntimeError(f'an agent is already live in {worktree}: abc123 (idle) — attach or stop it')
     ):
-        resume(worktree, 'proj@goal@agent', id=RESUMED)
+        resume(worktree, 'proj@goal@agent', revival=REVIVE)
     compare(calls, expected=[])  # never launched
 
 
 def test_resume_missing_worktree_raises(tmpdir: TempDir) -> None:
     with ShouldRaise(FileNotFoundError(tmpdir / 'nope')):
-        resume(tmpdir / 'nope', 'x', id=RESUMED)
+        resume(tmpdir / 'nope', 'x', revival=REVIVE)
 
 
 _CANONICAL = '<the address this session was launched under>'
@@ -273,6 +283,7 @@ def _address_archived(
     project: str = 'myproject',
     address: str | None = _CANONICAL,
     transcript: Path | None = None,
+    started_at: datetime = datetime(2026, 7, 13, 12, 0, tzinfo=timezone.utc),
 ) -> None:
     """A recorded session holding the ``<project>@g@agent`` address, unless told otherwise.
 
@@ -288,7 +299,7 @@ def _address_archived(
                 platform='claude',
                 native_id=native_id,
                 status='other',
-                started_at=datetime(2026, 7, 13, 12, 0, tzinfo=timezone.utc),
+                started_at=started_at,
                 address=str(Actor(project, 'g', 'agent')) if address is _CANONICAL else address,
                 project=project,
                 goal='g',
@@ -298,62 +309,141 @@ def _address_archived(
         )
 
 
-def test_resume_target_answers_from_the_archive_despite_a_rename(
-    tmpdir: TempDir, replace: Replacer
-) -> None:
+def _workspace_at(tmpdir: TempDir, replace: Replacer) -> Path:
     ws = tmpdir.makedir('ws')
     tmpdir.dump('ws/config.yaml', {'kind': 'workspace'})
     replace.in_environ('CHIMERA_WORKSPACE', str(ws))
-    _address_archived(ws, 'uuid-renamed')  # whatever the registry now calls it
-    assert resume_target(ws, 'claude', 'myproject@g@agent') == 'uuid-renamed'
+    return ws
 
 
-def test_resume_target_ignores_an_unaddressed_session_sharing_the_worktree(
-    tmpdir: TempDir, replace: Replacer
-) -> None:
-    # a raw `claude` or a one-shot errand records the same axes; reviving a human's
-    # private conversation under the agent's name is what an address prevents
-    ws = tmpdir.makedir('ws')
-    tmpdir.dump('ws/config.yaml', {'kind': 'workspace'})
-    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
-    _address_archived(ws, 'uuid-agent')
-    _address_archived(ws, 'uuid-a-human-opened-this', address=None)  # hand-launched
-    compare(resume_target(ws, 'claude', 'myproject@g@agent'), expected='uuid-agent')
+def _revived(native_id: str) -> Revival:
+    return Revival(Case.RESUME, f'session {native_id} still has its transcript', id=native_id)
 
 
-def test_resume_target_refuses_an_unseen_address(tmpdir: TempDir, replace: Replacer) -> None:
-    ws = tmpdir.makedir('ws')
-    tmpdir.dump('ws/config.yaml', {'kind': 'workspace'})
-    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
-    with ShouldRaise(NothingToResumeError('myproject@g@agent', 'no session recorded')):
-        resume_target(ws, 'claude', 'myproject@g@agent')
+class TestResumeTarget:
+    def test_answers_from_the_archive_despite_a_rename(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        ws = _workspace_at(tmpdir, replace)
+        _address_archived(ws, 'uuid-renamed')  # whatever the registry now calls it
+        compare(resume_target(ws, 'claude', 'myproject@g@agent'), expected=_revived('uuid-renamed'))
 
+    def test_ignores_an_unaddressed_session_sharing_the_worktree(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        # a raw `claude` or a one-shot errand records the same axes; reviving a human's
+        # private conversation under the agent's name is what an address prevents
+        ws = _workspace_at(tmpdir, replace)
+        _address_archived(ws, 'uuid-agent')
+        _address_archived(ws, 'uuid-a-human-opened-this', address=None)  # hand-launched
+        compare(resume_target(ws, 'claude', 'myproject@g@agent'), expected=_revived('uuid-agent'))
 
-def test_resume_target_refuses_outside_any_workspace(tmpdir: TempDir) -> None:
-    with ShouldRaise(
-        NothingToResumeError('myproject@g@agent', 'no workspace here to hold its archive')
-    ):
-        resume_target(tmpdir.path, 'claude', 'myproject@g@agent')
-
-
-def test_resume_target_refuses_when_the_transcript_is_gone(
-    tmpdir: TempDir, replace: Replacer
-) -> None:
-    # the field failure: claude had pruned the transcript, so the archive answered nothing
-    # and resume fell back to `claude --resume <name>` — which, finding no session by that
-    # name, dropped a *headless* job into its interactive session picker, where it sat
-    # blocked forever with no start hook ever firing
-    ws = tmpdir.makedir('ws')
-    tmpdir.dump('ws/config.yaml', {'kind': 'workspace'})
-    replace.in_environ('CHIMERA_WORKSPACE', str(ws))
-    gone = tmpdir.path / 'projects' / 'myproject-g-agent' / 'uuid-pruned.jsonl'
-    _address_archived(ws, 'uuid-pruned', transcript=gone)
-    with ShouldRaise(
-        NothingToResumeError(
-            'myproject@g@agent', f'the transcript of its last session is gone ({gone})'
+    def test_a_surviving_transcript_is_revived_and_the_index_never_asked(
+        self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        ws = _workspace_at(tmpdir, replace)
+        _address_archived(ws, 'uuid-kept', transcript=tmpdir.write('kept.jsonl', ''))
+        _address_archived(
+            ws,
+            'uuid-pruned',
+            transcript=tmpdir / 'gone.jsonl',
+            started_at=datetime(2026, 7, 14, 12, 0, tzinfo=timezone.utc),
         )
-    ):
-        resume_target(ws, 'claude', 'myproject@g@agent')
+        compare(resume_target(ws, 'claude', 'myproject@g@agent'), expected=_revived('uuid-kept'))
+        assert not [e for e in full_logs.actual() if 'session index' in str(e.get('message'))]
+
+    def test_refuses_an_unseen_address(self, tmpdir: TempDir, replace: Replacer) -> None:
+        ws = _workspace_at(tmpdir, replace)
+        with ShouldRaise(NothingToResumeError('myproject@g@agent', 'no session recorded')):
+            resume_target(ws, 'claude', 'myproject@g@agent')
+
+    def test_refuses_outside_any_workspace(self, tmpdir: TempDir) -> None:
+        with ShouldRaise(
+            NothingToResumeError('myproject@g@agent', 'no workspace here to hold its archive')
+        ):
+            resume_target(tmpdir.path, 'claude', 'myproject@g@agent')
+
+    def test_fresh_lets_an_unseen_address_start_over(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        ws = _workspace_at(tmpdir, replace)
+        compare(
+            resume_target(ws, 'claude', 'myproject@g@agent', fresh=True),
+            expected=Revival(Case.UNSEEN, 'no session recorded'),
+        )
+
+    def test_refuses_when_the_transcript_is_gone_and_nothing_holds_it(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        # the field failure: claude had pruned the transcript, so the archive answered nothing
+        # and resume fell back to `claude --resume <name>` — which, finding no session by that
+        # name, dropped a *headless* job into its interactive session picker, where it sat
+        # blocked forever with no start hook ever firing
+        ws = _workspace_at(tmpdir, replace)
+        _address_archived(ws, 'uuid-pruned', transcript=tmpdir / 'gone.jsonl')
+        with ShouldRaise(
+            NothingToResumeError(
+                'myproject@g@agent',
+                'the transcript of uuid-pruned is gone, and agentsview is not on the PATH to'
+                ' recover it from',
+            )
+        ):
+            resume_target(ws, 'claude', 'myproject@g@agent')
+
+    def test_says_when_the_index_does_not_hold_the_one_lost(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        ws = _workspace_at(tmpdir, replace)
+        _address_archived(ws, 'uuid-pruned', transcript=tmpdir / 'gone.jsonl')
+        _index_holds(replace)
+        with ShouldRaise(
+            NothingToResumeError(
+                'myproject@g@agent',
+                'the transcript of uuid-pruned is gone, and agentsview does not hold it',
+            )
+        ):
+            resume_target(ws, 'claude', 'myproject@g@agent')
+
+    def test_fresh_replaces_what_nothing_holds(self, tmpdir: TempDir, replace: Replacer) -> None:
+        ws = _workspace_at(tmpdir, replace)
+        _address_archived(ws, 'uuid-pruned', transcript=tmpdir / 'gone.jsonl')
+        with Archive.open(ws / 'state' / 'archive.db') as store:
+            lost = tuple(store.sessions())
+        revival = resume_target(ws, 'claude', 'myproject@g@agent', fresh=True)
+        compare(
+            revival,
+            expected=Revival(
+                Case.LOST,
+                'the transcript of uuid-pruned is gone, and agentsview is not on the PATH to'
+                ' recover it from',
+                lost=lost,
+            ),
+        )
+        assert revival.fresh
+
+    def test_recovers_what_the_index_holds_unasked(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        ws = _workspace_at(tmpdir, replace)
+        _address_archived(ws, 'uuid-pruned', transcript=tmpdir / 'gone.jsonl')
+        _index_holds(replace, 'uuid-pruned')
+        with Archive.open(ws / 'state' / 'archive.db') as store:
+            lost = tuple(store.sessions())
+        compare(
+            resume_target(ws, 'claude', 'myproject@g@agent'),
+            expected=Revival(
+                Case.RECOVER,
+                'the transcript of uuid-pruned is gone, but agentsview holds uuid-pruned',
+                lost=lost,
+                recoverable=frozenset({'uuid-pruned'}),
+            ),
+        )
+
+
+def test_the_cases_acted_on_unasked_are_the_ones_that_lose_nothing() -> None:
+    # the dial Chris expects to turn as real cases come up: today a replacement that can
+    # read its predecessors back starts unprompted, and one that would start blind asks
+    compare(UNASKED, expected=frozenset({Case.RESUME, Case.RECOVER}))
 
 
 def test_nothing_to_resume_names_the_cause_then_the_fresh_start_for_the_role() -> None:
@@ -361,11 +451,11 @@ def test_nothing_to_resume_names_the_cause_then_the_fresh_start_for_the_role() -
         str(NothingToResumeError('myproject@g@agent', 'no session recorded')),
         expected=(
             'nothing to resume for myproject@g@agent: no session recorded'
-            ' — start fresh with ch agent start -g g -p myproject'
+            ' — start fresh with ch agent resume --fresh -g g -p myproject'
         ),
     )
-    compare(fresh('myproject@@manager'), expected='ch chat -p myproject')
-    compare(fresh('@@captain'), expected='ch chat')
+    compare(fresh_start('myproject@@manager'), expected='ch chat --resume --fresh -p myproject')
+    compare(fresh_start('@@captain'), expected='ch chat --resume --fresh')
 
 
 def test_no_harness_can_resume_by_name_alone() -> None:
@@ -405,9 +495,42 @@ def _archived_agent_in_workspace(
     return ws
 
 
+def _pruned_and_unrecoverable(gone: Path) -> list[dict[str, object]]:
+    """
+    What resolving ``uuid-pruned`` logs on its way to a refusal: the archive passing over
+    its pruned row, the index found missing, then what is gone.
+    """
+    return [
+        {
+            'level': 'INFO',
+            'goal': 'g',
+            'native_id': 'uuid-pruned',
+            'transcript': str(gone),
+            'message': 'archive: skipping a session whose transcript is gone',
+        },
+        {
+            'level': 'INFO',
+            'goal': 'g',
+            'message': 'session index: none on this machine',
+            'index': 'agentsview',
+        },
+        {
+            'level': 'WARNING',
+            'goal': 'g',
+            'message': 'agent resume: every transcript gone',
+            'case': 'lost',
+            'address': 'proj@g@agent',
+            'platform': 'claude',
+            'lost': {'uuid-pruned': str(gone)},
+            'held': None,
+        },
+    ]
+
+
 _LOST = (
-    'nothing to resume for proj@g@agent: the transcript of its last session is gone'
-    ' ({gone}) — start fresh with ch agent start -g g -p proj'
+    'nothing to resume for proj@g@agent: the transcript of uuid-pruned is gone, and'
+    ' agentsview is not on the PATH to recover it from — start fresh with'
+    ' ch agent resume --fresh -g g -p proj'
 )
 
 
@@ -604,7 +727,7 @@ def test_agent_resume_cli_refuses_outside_a_workspace(
     calls = _stub(replace)
     message = (
         'nothing to resume for myproject@g@agent: no workspace here to hold its archive'
-        ' — start fresh with ch agent start -g g -p myproject'
+        ' — start fresh with ch agent resume --fresh -g g -p myproject'
     )
     command.run('agent', 'resume', '-g', 'g').check(
         output=f'Error: {message}',
@@ -618,6 +741,7 @@ def test_agent_resume_cli_refuses_outside_a_workspace(
                 'actor': None,
                 'project': None,
                 'dangerous': False,
+                'fresh': False,
                 'harness': None,
                 'model': None,
                 'dry': False,
@@ -655,13 +779,14 @@ def test_agent_resume_cli_with_passthrough(
                 'actor': None,
                 'project': None,
                 'dangerous': False,
+                'fresh': False,
                 'harness': None,
                 'model': None,
                 'dry': False,
             },
             middle=[
-                _agent_context_rendered(ws),
                 _archived_session_found('uuid-1234'),
+                _agent_context_rendered(ws),
                 launched(claude_cmd, expected),
             ],
         ),
@@ -704,10 +829,19 @@ def test_agent_resume_cli_resolves_the_session_through_the_archive(
                     'actor': None,
                     'project': None,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': False,
                 },
+            },
+            {
+                'level': 'INFO',
+                'goal': 'g',
+                'platform': 'claude',
+                'native_id': 'uuid-1234',
+                'address': 'proj@g@agent',
+                'message': 'agent resume: archived session',
             },
             {
                 'level': 'INFO',
@@ -717,14 +851,6 @@ def test_agent_resume_cli_resolves_the_session_through_the_archive(
                 'sha256': digest,
                 'sources': context_sources(ws, 'agent', pinned=project.resolve()),
                 'message': 'context: rendered',
-            },
-            {
-                'level': 'INFO',
-                'goal': 'g',
-                'platform': 'claude',
-                'native_id': 'uuid-1234',
-                'address': 'proj@g@agent',
-                'message': 'agent resume: archived session',
             },
             # no `agent: launching` — a resume records no launch to be claimed
             {**launched(claude_cmd, expected), 'goal': 'g'},
@@ -742,9 +868,9 @@ def test_agent_resume_cli_refuses_a_headless_revival_of_a_lost_transcript(
     # dropped the headless job into an interactive picker — blocked indefinitely, no
     # session-start hook ever firing. A resume with nothing to revive must refuse instead
     gone = tmpdir.path / 'projects' / 'proj-g-agent' / 'uuid-pruned.jsonl'
-    ws = _archived_agent_in_workspace(tmpdir, replace, 'uuid-pruned', transcript=gone)
+    _archived_agent_in_workspace(tmpdir, replace, 'uuid-pruned', transcript=gone)
     calls = _stub(replace)
-    message = _LOST.format(gone=gone)
+    message = _LOST
     command.run('agent', 'resume', '-g', 'g', 'carry on').check(
         output=f'Error: {message}',
         return_code=1,
@@ -761,19 +887,13 @@ def test_agent_resume_cli_refuses_a_headless_revival_of_a_lost_transcript(
                     'actor': None,
                     'project': None,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': False,
                 },
             },
-            _agent_context_rendered(ws),
-            {
-                'level': 'INFO',
-                'goal': 'g',
-                'native_id': 'uuid-pruned',
-                'transcript': str(gone),
-                'message': 'archive: skipping a session whose transcript is gone',
-            },
+            *_pruned_and_unrecoverable(gone),
             {
                 'level': 'ERROR',
                 'command': 'agent resume',
@@ -792,9 +912,9 @@ def test_agent_resume_cli_dry_reports_the_same_refusal(
     # --dry must take the decision the real run would: a preview that said "by name" and
     # a run that hung in a picker is how the failure went unnoticed
     gone = tmpdir.path / 'projects' / 'proj-g-agent' / 'uuid-pruned.jsonl'
-    ws = _archived_agent_in_workspace(tmpdir, replace, 'uuid-pruned', transcript=gone)
+    _archived_agent_in_workspace(tmpdir, replace, 'uuid-pruned', transcript=gone)
     calls = _stub(replace)
-    message = _LOST.format(gone=gone)
+    message = _LOST
     command.run('agent', 'resume', '-g', 'g', '--dry').check(
         output=f'Error: {message}',
         return_code=1,
@@ -807,24 +927,331 @@ def test_agent_resume_cli_dry_reports_the_same_refusal(
                 'actor': None,
                 'project': None,
                 'dangerous': False,
+                'fresh': False,
                 'harness': None,
                 'model': None,
                 'dry': True,
             },
             error=f'NothingToResumeError: {message}',
-            middle=[
-                _agent_context_rendered(ws),
-                {
-                    'level': 'INFO',
-                    'goal': 'g',
-                    'native_id': 'uuid-pruned',
-                    'transcript': str(gone),
-                    'message': 'archive: skipping a session whose transcript is gone',
-                },
-            ],
+            middle=_pruned_and_unrecoverable(gone),
         ),
     )
     compare(calls, expected=[])
+
+
+_FIRST = '86d76ad9-7108-496c-973f-287db5914c67'
+_SECOND = '257bfa8d-d9c8-4fed-b6fb-f38e56ca0022'
+
+
+def _lost_in_workspace(tmpdir: TempDir, replace: Replacer) -> tuple[Path, list[ArchiveSession]]:
+    """
+    The unicode-error case: ``proj@g@agent``'s two sessions, both transcripts pruned.
+
+    Returns the workspace and the archived rows, oldest first.
+    """
+    ws = _archived_agent_in_workspace(
+        tmpdir, replace, _FIRST, transcript=tmpdir / 'projects' / f'{_FIRST}.jsonl'
+    )
+    _address_archived(
+        ws,
+        _SECOND,
+        project='proj',
+        transcript=tmpdir / 'projects' / f'{_SECOND}.jsonl',
+        started_at=datetime(2026, 7, 14, 12, 0, tzinfo=timezone.utc),
+    )
+    with Archive.open(ws / 'state' / 'archive.db') as store:
+        return ws, store.sessions(address='proj@g@agent')
+
+
+def _index_holds(replace: Replacer, *native_ids: str) -> list[object]:
+    """
+    Put a session index on the PATH holding ``native_ids``, and only those.
+
+    The index and the harness share :class:`subprocess.Popen`, so one stand-in answers for
+    both; returns the ``claude`` launches as ``(argv, cwd)``, as ``capture_launches`` does.
+    """
+    replace.in_module(
+        shutil.which,
+        lambda cmd, *a, **kw: f'/opt/bin/{cmd}' if cmd == session_index.BINARY else None,
+    )
+
+    def agentsview(argv: list[str], **kw: object) -> PopenBehaviour:
+        if argv[3] in native_ids:
+            return PopenBehaviour(stdout=json.dumps({'id': argv[3]}).encode())
+        return PopenBehaviour(stderr=b'{"error":"not_found"}', returncode=1)
+
+    launches: list[object] = []
+
+    def claude(argv: list[str], cwd: object = None, **kw: object) -> PopenBehaviour:
+        launches.append((argv, cwd))
+        return PopenBehaviour(pid=os.getpid())
+
+    replace.on_class(Claude.live, lambda self, cwd=None: [])
+    mock_programs(replace, agentsview=agentsview, claude=claude)
+    return launches
+
+
+def _lost_lines(tmpdir: TempDir) -> list[dict[str, object]]:
+    """
+    What resolving the lost address logs before any decision: the archive passing over
+    each pruned row, newest first, then the summary of what is gone.
+    """
+    return [
+        {
+            'level': 'INFO',
+            'goal': 'g',
+            'native_id': native_id,
+            'transcript': str(tmpdir / 'projects' / f'{native_id}.jsonl'),
+            'message': 'archive: skipping a session whose transcript is gone',
+        }
+        for native_id in (_SECOND, _FIRST)
+    ]
+
+
+def _replacement_context(
+    ws: Path, lost: list[ArchiveSession], recoverable: frozenset[str]
+) -> tuple[str, Path]:
+    knowledge = (ws / 'proj' / 'knowledge').resolve()
+    text = f"{AGENT_ROLE_TEXT}\n\n{replacement(ROLE_AGENT, 'proj@g@agent', lost, knowledge, recoverable)}"
+    digest = sha256(text.encode()).hexdigest()
+    return text, ws / 'state' / 'context' / f'proj@g@agent-{digest[:8]}.md'
+
+
+def _rendered(ws: Path, text: str, context: Path) -> dict[str, object]:
+    return {
+        'level': 'INFO',
+        'goal': 'g',
+        'session': 'proj@g@agent',
+        'path': str(context),
+        'sha256': sha256(text.encode()).hexdigest(),
+        'sources': context_sources(ws, 'agent', pinned=(ws / 'proj').resolve()),
+        'message': 'context: rendered',
+    }
+
+
+def _resume_params(
+    prompt: str | None = None, dry: bool = False, fresh: bool = False
+) -> dict[str, object]:
+    return {
+        'prompt': prompt,
+        'goal': 'g',
+        'actor': None,
+        'project': None,
+        'dangerous': False,
+        'fresh': fresh,
+        'harness': None,
+        'model': None,
+        'dry': dry,
+    }
+
+
+class TestResumeCases:
+    # resume picks its behaviour by the state of what it would revive: live (refused, as
+    # ever), resumable, recoverable from the session index, or lost beyond it
+
+    def test_recoverable_starts_a_briefed_replacement(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        ws, lost = _lost_in_workspace(tmpdir, replace)
+        calls = _index_holds(replace, _FIRST, _SECOND)
+        text, context = _replacement_context(ws, lost, frozenset({_FIRST, _SECOND}))
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        claude_cmd = [
+            'claude',
+            '--bg',
+            '--name',
+            'proj@g@agent',
+            '--append-system-prompt-file',
+            str(context),
+            'carry on',
+        ]
+        command.run('agent', 'resume', '-g', 'g', 'carry on').check(
+            output=(
+                f'Started a fresh agent in {worktree}: the transcripts of {_FIRST}, {_SECOND}'
+                f' are gone, but agentsview holds {_FIRST}, {_SECOND}'
+            ),
+            logging=action_logs(
+                'agent resume',
+                'chimera.commands.agent.resume',
+                _resume_params('carry on'),
+                middle=[
+                    *_lost_lines(tmpdir),
+                    {
+                        'level': 'INFO',
+                        'message': 'session index: probed',
+                        'index': 'agentsview',
+                        'asked': [_FIRST, _SECOND],
+                        'found': [_FIRST, _SECOND],
+                    },
+                    {
+                        'level': 'WARNING',
+                        'message': 'agent resume: every transcript gone',
+                        'case': 'recover',
+                        'address': 'proj@g@agent',
+                        'platform': 'claude',
+                        'lost': {
+                            native_id: str(tmpdir / 'projects' / f'{native_id}.jsonl')
+                            for native_id in (_FIRST, _SECOND)
+                        },
+                        'held': [_FIRST, _SECOND],
+                    },
+                    _rendered(ws, text, context),
+                    launching(claude_cmd, worktree),
+                    launched(claude_cmd, worktree),
+                ],
+            ),
+        )
+        compare(context.read_text(), expected=text)
+        compare(calls, expected=[(claude_cmd, worktree)])
+
+    def test_dry_reports_the_recoverable_case_and_the_brief(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        ws, lost = _lost_in_workspace(tmpdir, replace)
+        calls = _index_holds(replace, _SECOND)
+        text, context = _replacement_context(ws, lost, frozenset({_SECOND}))
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        why = f'the transcripts of {_FIRST}, {_SECOND} are gone, but agentsview holds {_SECOND}'
+        run = command.run('agent', 'resume', '-g', 'g', '--dry')
+        compare(
+            run.output.captured.strip().split('\n')[:8],
+            expected=[
+                f'Would start a fresh agent in {worktree}: {why}',
+                f'case: recover — {why}',
+                'harness: claude',
+                'address: proj@g@agent',
+                'prompt: (interactive)',
+                *sources_lines(context_sources(ws, 'agent', pinned=(ws / 'proj').resolve()))[:3],
+            ],
+        )
+        assert run.output.captured.strip().endswith(f'{context}\n---\n{text}')
+        compare(calls, expected=[])  # nothing launched
+
+    def test_lost_beyond_the_index_refuses(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        # no index on the PATH (the suite's default): nothing can hand the history back,
+        # so a replacement would start blind — only an explicit --fresh asks for that
+        _lost_in_workspace(tmpdir, replace)
+        calls = _stub(replace)
+        message = (
+            f'nothing to resume for proj@g@agent: the transcripts of {_FIRST}, {_SECOND} are'
+            ' gone, and agentsview is not on the PATH to recover them from — start fresh'
+            ' with ch agent resume --fresh -g g -p proj'
+        )
+        command.run('agent', 'resume', '-g', 'g', 'carry on').check(
+            output=f'Error: {message}',
+            return_code=1,
+            logging=action_logs(
+                'agent resume',
+                'chimera.commands.agent.resume',
+                _resume_params('carry on'),
+                error=f'NothingToResumeError: {message}',
+                middle=[
+                    *_lost_lines(tmpdir),
+                    {
+                        'level': 'INFO',
+                        'message': 'session index: none on this machine',
+                        'index': 'agentsview',
+                    },
+                    {
+                        'level': 'WARNING',
+                        'message': 'agent resume: every transcript gone',
+                        'case': 'lost',
+                        'address': 'proj@g@agent',
+                        'platform': 'claude',
+                        'lost': {
+                            native_id: str(tmpdir / 'projects' / f'{native_id}.jsonl')
+                            for native_id in (_FIRST, _SECOND)
+                        },
+                        'held': None,
+                    },
+                ],
+            ),
+        )
+        compare(calls, expected=[])  # never launched
+
+    def test_an_index_holding_none_of_them_refuses_too(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        _lost_in_workspace(tmpdir, replace)
+        _index_holds(replace)
+        run = command.run('agent', 'resume', '-g', 'g', '--dry')
+        compare(
+            run.output.captured.strip(),
+            expected=(
+                f'Error: nothing to resume for proj@g@agent: the transcripts of {_FIRST},'
+                f' {_SECOND} are gone, and agentsview holds none of them — start fresh with'
+                ' ch agent resume --fresh -g g -p proj'
+            ),
+        )
+        compare(run.return_code, expected=1)
+
+    def test_fresh_starts_a_replacement_told_to_rederive_from_git(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        ws, lost = _lost_in_workspace(tmpdir, replace)
+        calls = _stub(replace)
+        text, context = _replacement_context(ws, lost, frozenset())
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        why = (
+            f'the transcripts of {_FIRST}, {_SECOND} are gone, and agentsview is not on the'
+            ' PATH to recover them from'
+        )
+        run = command.run('agent', 'resume', '-g', 'g', '--fresh', 'start over')
+        compare(run.output.captured.strip(), expected=f'Started a fresh agent in {worktree}: {why}')
+        compare(context.read_text(), expected=text)
+        compare(
+            calls,
+            expected=[
+                (
+                    [
+                        'claude',
+                        '--bg',
+                        '--name',
+                        'proj@g@agent',
+                        '--append-system-prompt-file',
+                        str(context),
+                        'start over',
+                    ],
+                    worktree,
+                )
+            ],
+        )
+
+    def test_fresh_never_overrides_a_session_that_can_be_revived(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        # --fresh is permission to start over when nothing can be revived, not an order
+        ws = _archived_agent_in_workspace(tmpdir, replace, 'uuid-1234')
+        calls = _stub(replace)
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        run = command.run('agent', 'resume', '-g', 'g', '--fresh')
+        compare(run.output.captured.strip(), expected=f'Resumed agent in {worktree}')
+        resumed = ['claude', '--resume', 'uuid-1234', '--name', 'proj@g@agent']
+        context = ['--append-system-prompt-file', str(_agent_context(ws))]
+        compare(calls, expected=[([*resumed, *context], worktree)])
+
+    def test_live_is_still_refused_and_dry_says_so(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        _archived_agent_in_workspace(tmpdir, replace, 'uuid-1234')
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        calls = _stub(replace, sessions=[_agent_at(worktree, 'uuid-1234')])
+        # typer tags what it lets through, so the message is what can be pinned
+        with ShouldRaise(RuntimeError, match=r'already live in .*: uuid-1234 \(idle\) — attach'):
+            command.run('agent', 'resume', '-g', 'g')
+        run = command.run('agent', 'resume', '-g', 'g', '--dry')
+        compare(
+            run.output.captured.strip().split('\n')[:3],
+            expected=[
+                f'Would resume agent in {worktree}',
+                'case: resume — session uuid-1234 still has its transcript',
+                f'note: an agent is already live in {worktree}: uuid-1234 (idle) — a real'
+                ' resume would refuse: attach or stop it',
+            ],
+        )
+        compare(calls, expected=[])
 
 
 def test_stop_is_keyed_by_worktree_so_a_rename_cannot_hide_a_session(
@@ -890,7 +1317,7 @@ def test_extra_bypass_flags_refused_under_an_ai_agent(tmpdir: TempDir, replace: 
     with ShouldRaise(refused):
         agent(worktree, 'n', extra=['--dangerously-skip-permissions'])
     with ShouldRaise(refused):
-        resume(worktree, 'n', extra=['--dangerously-skip-permissions'], id=RESUMED)
+        resume(worktree, 'n', extra=['--dangerously-skip-permissions'], revival=REVIVE)
     compare(calls, expected=[])  # never launched
 
 
@@ -1250,7 +1677,7 @@ def test_agent_passthrough_model_beats_spec_model(tmpdir: TempDir, replace: Repl
 def test_resume_spec_model_rides_as_model_flag(tmpdir: TempDir, replace: Replacer) -> None:
     worktree = tmpdir.makedir('wt')
     calls = _stub(replace)
-    resume(worktree, 'proj@goal@agent', spec=AgentSpec('claude', 'opus'), id=RESUMED)
+    resume(worktree, 'proj@goal@agent', spec=AgentSpec('claude', 'opus'), revival=REVIVE)
     expected = ['claude', '--resume', RESUMED, '--name', 'proj@goal@agent', '--model', 'opus']
     compare(calls, expected=[(expected, worktree)])
 
@@ -1627,7 +2054,7 @@ def test_agent_resume_cli_dry_previews_the_archived_session(
         output='\n'.join(
             [
                 f'Would resume agent in {expected_wt}',
-                'session: uuid-1234',
+                'case: resume — session uuid-1234 still has its transcript',
                 'harness: claude',
                 'address: proj@g@agent',
                 'prompt: (interactive)',
@@ -1647,11 +2074,12 @@ def test_agent_resume_cli_dry_previews_the_archived_session(
                 'actor': None,
                 'project': None,
                 'dangerous': False,
+                'fresh': False,
                 'harness': None,
                 'model': None,
                 'dry': True,
             },
-            middle=[_agent_context_rendered(ws), _archived_session_found('uuid-1234')],
+            middle=[_archived_session_found('uuid-1234'), _agent_context_rendered(ws)],
         ),
     )
     compare(calls, expected=[])  # nothing launched

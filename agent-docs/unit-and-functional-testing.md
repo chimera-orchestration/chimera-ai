@@ -33,6 +33,7 @@ one looked new:
 | ongoing | **`fblog`, this repo's own git state and network, `~/.claude/settings.json`** | a hand-kept `_no_chimera_checkout` fixture in `tests/commands/doctor/test_doctor.py` |
 | 2026-09-01 | the host's **bash version** — typer probes it before emitting a completion script and branches on it (this box ships 3.2, a runner 5.x). Found by `_no_host_lookups` on the run that introduced it, not by CI | the test neutralises typer's probe |
 | 2026-12-01 | the host's **`checkout.workers`** — `Git.worktree_add` only chooses a worker count when the user has none, so its test failed under a bare `pytest` on a box that sets one (or injects it via `GIT_CONFIG_COUNT`, which `happy.sh` never pinned). Found in review, not CI | `_no_host_git_config` |
+| 2026-12-04 | whether **agentsview is installed** — `ch agent resume` probes it when every transcript is gone, and this box has it while CI never will | decided absent in `_no_host_lookups` in the commit that introduced the probe, before it could decide anything |
 
 The table is the point, and it is append-only: a new instance goes in a **new row here**,
 never in a fresh paragraph elsewhere. Four write-ups in four corners is what let the class
@@ -51,7 +52,9 @@ conftest cannot be walked past; a local stub protects only its own file.
 
 - `_no_host_lookups` — `shutil.which` refuses any name the suite has not decided about, so
   "is X installed" can never be answered by the machine. A test that means to decide it
-  stubs `shutil.which` itself, as the `fblog`/`brew` tests do.
+  stubs `shutil.which` itself, as the `fblog`/`brew` tests do. One name is decided
+  *absent*: the session index (`chimera.session_index.BINARY`), which every resume of a lost
+  transcript asks for — a developer box usually has agentsview, CI never does.
 - `_stub_harness_binaries` — prepends a dir holding an inert stub per registered harness, so
   `available()` answers *available* everywhere, through the real `shutil.which` rather than
   around it. A test wanting the other answer says so: `replace.in_environ('PATH', '')`. The

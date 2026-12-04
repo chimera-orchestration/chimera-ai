@@ -182,10 +182,27 @@ pick a winner among them.
   pruned: the archive rightly answered nothing resumable, chimera fell back to by-name, and
   the job had to be stopped by hand. The build is unrecorded — precisely because no hook
   ever fired to stamp it (the machine ran 2.1.266 the next day).
-- So chimera **never builds `--resume <name>`**: `Agent.resume` requires the id, and
-  `resume_target` refuses — cause named, fresh start pointed at — when the archive can't
-  supply one. A pruned transcript is claude's retention talking, not damage: the row stays,
-  marked gone (`ch session show`), and the refusal names the file that vanished.
+- So chimera **never builds `--resume <name>`**: `Agent.resume` requires the id. A pruned
+  transcript is claude's retention talking, not damage: the row stays, marked gone
+  (`ch session show`).
+- When **every** session at an address has lost its transcript (observed 2026-12-04: both
+  of `unicode-error`'s), what resume does turns on whether their history survives
+  elsewhere. `resume_target` returns a `Revival` whose `Case` says which:
+  `resume` (a transcript survives — revive it), `recover` (all gone, but the machine's
+  session index holds some), `lost` (all gone, nothing holds them) or `unseen` (nothing
+  ever recorded). `UNASKED` — today `resume` and `recover` — is acted on unprompted; the
+  rest refuse unless `--fresh`. That set is the dial, and is expected to move as cases come
+  up. A replacement is a **cold start at the same address** (launch recorded, claimed by the
+  start hook like any other) whose context appends a brief (`chimera.prime.replacement`):
+  the lost sessions oldest first by id with their archived start/end, where to read them
+  back (or re-derive from git), and a summary to leave in `knowledge/`.
+- The index is asked by `chimera.session_index.indexed` — agentsview today, and nothing
+  else knows that. A **soft probe**: never imported, nothing in `pyproject.toml`;
+  `agentsview` is looked for on the PATH and asked `session get <id> --json` with a 5s
+  timeout per session. Observed v0.49.1: held → exit 0, a JSON object whose `id` is the
+  session's; not held → exit 1, error JSON on stderr; a stale archive prints a warning to
+  stderr either way. Anything short of a clean yes — no binary, non-zero, a hang,
+  unparsable stdout — is a no. Deciding "gone" is a `Path.exists()` per row: no model turn.
 
 ### Non-conversation sessions
 

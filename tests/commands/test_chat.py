@@ -11,12 +11,12 @@ from chimera.agent_env import ROLE_CAPTAIN, ROLE_MANAGER
 from chimera.agents import AgentSession
 from chimera.archive import Archive, ArchiveSession
 from chimera.agents.claude import Claude
-from chimera.commands.agent import NothingToResumeError
+from chimera.commands.agent import Case, NothingToResumeError, Revival
 from chimera.commands.chat import ChatAlreadyLiveError, GoalHasAgentError, chat, chat_target
 from chimera.config import ProjectConfig, UserError
 from chimera.context import Project, Scope
 from chimera.dry import Dry
-from chimera.prime import prime
+from chimera.prime import prime, replacement
 from tests.cli import (
     Command,
     action_logs,
@@ -37,19 +37,29 @@ def _project_obj(directory: Path) -> Project:
     return Project(directory, ProjectConfig(kind='project', repo=Path('/r')))
 
 
-def _archived_chat(workspace: Path, native_id: str, address: str) -> None:
+def _archived_chat(
+    workspace: Path, native_id: str, address: str, transcript: Path | None = None
+) -> ArchiveSession:
     """A chat session recorded under ``address`` — what a migration leaves behind."""
+    session = ArchiveSession(
+        platform='claude',
+        native_id=native_id,
+        status='other',
+        started_at=datetime(2026, 7, 17, 9, 0, tzinfo=timezone.utc),
+        address=address,
+        transcript=transcript,
+        workspace=workspace.name,
+    )
     with Archive.open(workspace / 'state' / 'archive.db') as store:
-        store.record_session(
-            ArchiveSession(
-                platform='claude',
-                native_id=native_id,
-                status='other',
-                started_at=datetime(2026, 7, 17, 9, 0, tzinfo=timezone.utc),
-                address=address,
-                workspace=workspace.name,
-            )
-        )
+        store.record_session(session)
+    return session
+
+
+def _lost_chat(workspace: Path, address: str) -> ArchiveSession:
+    """
+    A chat recorded under ``address`` whose transcript the harness has since pruned.
+    """
+    return _archived_chat(workspace, 'uuid-pruned', address, workspace / 'gone.jsonl')
 
 
 def _stub(replace: Replacer, live: Iterable[AgentSession] = ()) -> list[object]:
@@ -131,6 +141,22 @@ class TestChat:
                 )
             ],
         )
+
+    def test_a_replacement_chat_claims_its_address(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+        replace.in_environ('CHIMERA_WORKSPACE', str(tmpdir / 'lycia'))
+        ws = tmpdir.path / 'lycia'
+        lost = _lost_chat(ws, str(Captain()))
+        calls = _stub(replace)
+        revival = Revival(Case.LOST, 'the transcript of uuid-pruned is gone', lost=(lost,))
+        chat(ws, str(Captain()), 'pick up', resume=True, revival=revival)
+        compare(calls, expected=[(['claude', '--bg', '--name', '@@captain', 'pick up'], ws)])
+        with Archive.open(ws / 'state' / 'archive.db') as store:
+            claim = store.claim_launch('claude', ws, now=datetime.now(timezone.utc))
+        assert claim is not None
+        compare(claim.address, expected='@@captain')
 
     def test_refuses_when_the_chat_itself_is_live(self, tmpdir: TempDir, replace: Replacer) -> None:
         ws = tmpdir.makedir('lycia')
@@ -232,6 +258,7 @@ def test_chat_cli_launches_the_captain(
                     'prompt': None,
                     'resume': False,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': False,
@@ -287,6 +314,7 @@ def test_chat_cli_project_scope(tmpdir: TempDir, replace: Replacer, command: Com
                     'prompt': None,
                     'resume': False,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': False,
@@ -355,6 +383,7 @@ def test_chat_cli_manager_layers_project_role_directives(
                     'prompt': None,
                     'resume': False,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': False,
@@ -400,6 +429,7 @@ def test_chat_cli_goal_scope_refuses(tmpdir: TempDir, replace: Replacer, command
                 'prompt': None,
                 'resume': False,
                 'dangerous': False,
+                'fresh': False,
                 'harness': None,
                 'model': None,
                 'dry': False,
@@ -431,6 +461,7 @@ def test_chat_cli_explicit_goal_never_launches_the_captain(
                 'prompt': None,
                 'resume': False,
                 'dangerous': False,
+                'fresh': False,
                 'harness': None,
                 'model': None,
                 'dry': False,
@@ -474,12 +505,20 @@ def test_chat_cli_resume(tmpdir: TempDir, replace: Replacer, command: Command) -
                     'prompt': None,
                     'resume': True,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': False,
                     'project': None,
                     'goal': None,
                 },
+            },
+            {
+                'level': 'INFO',
+                'platform': 'claude',
+                'native_id': 'uuid-captain',
+                'address': '@@captain',
+                'message': 'agent resume: archived session',
             },
             {
                 'level': 'INFO',
@@ -490,18 +529,78 @@ def test_chat_cli_resume(tmpdir: TempDir, replace: Replacer, command: Command) -
                 'message': 'context: rendered',
             },
             # no `agent: launching` — a resume records no launch to be claimed
-            {
-                'level': 'INFO',
-                'platform': 'claude',
-                'native_id': 'uuid-captain',
-                'address': '@@captain',
-                'message': 'agent resume: archived session',
-            },
             launched(claude_cmd, ws),
             {'level': 'INFO', 'command': 'chat', 'phase': 'end'},
         ],
     )
     compare(calls, expected=[(claude_cmd, ws)])
+
+
+def test_chat_cli_resume_fresh_previews_a_briefed_manager(
+    tmpdir: TempDir, replace: Replacer, command: Command
+) -> None:
+    ws = _workspace(tmpdir, replace, {'kind': 'workspace', 'captain': 'pegasus'})
+    tmpdir.dump('lycia/proj/config.yaml', {'kind': 'project', 'repo': str(ws / 'proj')})
+    os.chdir(ws / 'proj')
+    lost = _lost_chat(ws, 'proj@@manager')
+    calls = _stub(replace)
+    project = (ws / 'proj').resolve()
+    brief = replacement(ROLE_MANAGER, 'proj@@manager', [lost], project / 'knowledge')
+    text = f'{MANAGER_TEXT}\n\n{brief}'
+    digest = sha256(text.encode()).hexdigest()
+    context = ws / 'state' / 'context' / f'proj@@manager-{digest[:8]}.md'
+    why = (
+        'the transcript of uuid-pruned is gone, and agentsview is not on the PATH to recover'
+        ' it from'
+    )
+    run = command.run('chat', '--resume', '--fresh', '--dry')
+    compare(
+        run.output.captured.strip(),
+        expected='\n'.join(
+            [
+                f'Would start a fresh chat proj@@manager in {project}: {why}',
+                f'case: lost — {why}',
+                'harness: claude',
+                'address: proj@@manager',
+                'prompt: (interactive)',
+                *sources_lines(context_sources(ws, 'manager', pinned=project)),
+                f'context: {context}',
+                '---',
+                text,
+            ]
+        ),
+    )
+    compare(calls, expected=[])  # nothing launched
+
+
+def test_chat_cli_resume_without_fresh_refuses_what_nothing_holds(
+    tmpdir: TempDir, replace: Replacer, command: Command
+) -> None:
+    ws = _workspace(tmpdir, replace, {'kind': 'workspace', 'captain': 'pegasus'})
+    _lost_chat(ws, str(Captain()))
+    calls = _stub(replace)
+    run = command.run('chat', '--resume', '--dry')
+    compare(
+        run.output.captured.strip(),
+        expected=(
+            'Error: nothing to resume for @@captain: the transcript of uuid-pruned is gone, and'
+            ' agentsview is not on the PATH to recover it from — start fresh with'
+            ' ch chat --resume --fresh'
+        ),
+    )
+    compare(calls, expected=[])
+
+
+def test_chat_cli_fresh_needs_resume(tmpdir: TempDir, replace: Replacer, command: Command) -> None:
+    _workspace(tmpdir, replace, {'kind': 'workspace', 'captain': 'pegasus'})
+    calls = _stub(replace)
+    run = command.run('chat', '--fresh')
+    compare(
+        run.output.captured.strip(),
+        expected='Error: --fresh qualifies --resume: a chat without it is already fresh',
+    )
+    compare(run.return_code, expected=1)
+    compare(calls, expected=[])
 
 
 def test_chat_cli_dry_previews_without_launching(
@@ -535,6 +634,7 @@ def test_chat_cli_dry_previews_without_launching(
                     'prompt': None,
                     'resume': False,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': True,
@@ -588,6 +688,7 @@ def test_chat_cli_dry_previews_beside_the_live_chat(
                     'prompt': None,
                     'resume': False,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': True,
@@ -645,6 +746,7 @@ def test_chat_cli_dry_project_scope_leads_with_the_manager_role(
                     'prompt': None,
                     'resume': False,
                     'dangerous': False,
+                    'fresh': False,
                     'harness': None,
                     'model': None,
                     'dry': True,
