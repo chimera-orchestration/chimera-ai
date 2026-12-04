@@ -193,6 +193,25 @@ stores as **`addressable`**. It fails open (both signals
 absent ⇒ treat as a conversation), because a real chat losing its mail is worse than a draft
 gaining one.
 
+### Stopping a one-shot `claude -p`
+
+Observed 2.1.333, thirteen trials in a scratch workspace (2026-12-01), signalling 0.5–2.5s in:
+
+| signal | exit | time to exit | SessionEnd | archive row |
+|---|---|---|---|---|
+| none | 0 | — | fires | closed |
+| SIGTERM | 143 | 0.93–1.04s | fires | closed |
+| SIGINT | 0 (partial stdout) | 1.09s | fires | closed |
+| SIGKILL | -9 | 0.01s | never | left open (`status: startup`) |
+| SIGINT, then SIGTERM 0–0.3s later | 0 | 1.04–1.22s | fires | closed |
+| SIGTERM twice, 0.2s apart | 143 | 1.13s | fires | closed |
+
+SessionStart had already fired when the signal came 0.5s after spawn, so even an early kill
+leaves a row. Hence
+`Claude.run` stops a run it no longer wants — cancelled, timed out, interrupted — with
+SIGTERM and falls back to SIGKILL only after `_STOP_GRACE`. A second signal does not
+force-quit it, so Ctrl-C (the terminal's SIGINT, then ours) still closes the session.
+
 ### What a hook can and cannot stop
 
 `SessionStart` **cannot block** (documented): exit code 2 renders stderr to the user as a hook

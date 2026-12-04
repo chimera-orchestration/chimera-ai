@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from testfixtures import Command as _Command
@@ -191,6 +192,16 @@ def mock_programs(replace: Replacer, **programs: Program) -> ProgramPopen:
     return Popen
 
 
+def hide_host_git_config(replace: Replacer) -> None:
+    """
+    Blind every git subprocess to config the machine supplies, by file or by environment.
+    """
+    replace.in_environ('GIT_CONFIG_GLOBAL', os.devnull)
+    replace.in_environ('GIT_CONFIG_SYSTEM', os.devnull)
+    replace.in_environ('GIT_CONFIG_COUNT', not_there)  # GIT_CONFIG_KEY_<n>/VALUE_<n> pairs
+    replace.in_environ('GIT_CONFIG_PARAMETERS', not_there)  # what `git -c` hands its children
+
+
 def capture_launches(replace: Replacer) -> list[object]:
     """Record every ``claude`` launch as ``(argv, cwd)``, letting other commands run.
 
@@ -248,6 +259,7 @@ def capture_runs(replace: Replacer, reply: str | Exception = '') -> list[Headles
         tools: Tools = Tools.READONLY,
         timeout: float | None = None,
         strict: bool = False,
+        cancel: Event | None = None,
     ) -> str:
         runs.append(
             HeadlessRun(self.platform, cwd, name, prompt, input, model, tools, strict, timeout)

@@ -2,10 +2,15 @@ import json
 import re
 import subprocess
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from string import Template
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
 from giterator import GitError
@@ -144,8 +149,16 @@ def review(
     _check_pr_repo(git, meta['url'], project)
     number, head_oid = int(str(meta['number'])), str(meta['headRefOid'])
     cache = _slug_cache(git, number)
-    goal = _goal(git, repo, worktrees_root, number, meta, spec, cache)
-    tracking = _wire_tracking(git, repo, meta, dry)
+    goal, tracking = _goal(
+        git,
+        repo,
+        worktrees_root,
+        number,
+        meta,
+        spec,
+        cache,
+        partial(_wire_tracking, git, repo, meta, dry),
+    )
     agent_worktree = worktree_path(worktrees_root, goal, AGENT)
     with git.ref_log(
         'review: refs',
@@ -155,7 +168,7 @@ def review(
         worktree=str(agent_worktree),
     ):
         dry(_ensure_goal, git, repo, worktrees_root, goal, number, head_oid, tracking)
-    dry(cache.unlink, missing_ok=True)  # the goal carries the name from here on
+    dry(_forget, cache)  # the goal carries the name from here on
     if into is not None:
         dry(checkout_here, git, branch(goal, HUMAN), into, 'review')
     if launch:
@@ -182,9 +195,21 @@ def _goal(
     meta: dict[str, object],
     spec: AgentSpec,
     cache: Path,
-) -> str:
+    wire: Callable[[], str],
+) -> tuple[str, str]:
     """
-    The goal reviewing PR ``number``: an existing one, else ``pr-<N>-<slug>``, else ``pr-<N>``.
+    The goal reviewing PR ``number``, and the tracking ref ``wire`` wired for it: an
+    existing goal, else ``pr-<N>-<slug>``, else ``pr-<N>``.
+
+    The two are independent, and each is seconds of waiting on someone else — a model, a
+    remote — so a goal that needs naming is named *while* ``wire`` fetches the PR: the
+    model's turn then costs a review no wall time unless it outlasts the network. Only the
+    run itself leaves this thread: the ``review:`` lines are still logged from it, in order,
+    while the harness's own ``agent: run`` line lands wherever the model happens to answer.
+    A failure or interrupt — in ``wire`` or while waiting on the model after it — cancels
+    the run, waits for the harness to kill it, then raises: no model turn outlives the
+    review. A name the model had already given is still cached, so the retry doesn't ask
+    again.
 
     An existing goal wins outright (:func:`_existing_goal`), so a retitled PR never mints a
     second goal and goals named before slugs existed keep working. Otherwise ``spec``'s
@@ -203,7 +228,7 @@ def _goal(
     names = _goal_names(git, worktrees_root)
     if (existing := _existing_goal(git, names, number)) is not None:
         logger.bind(goal=existing, named='existing').info('review: goal')
-        return existing
+        return existing, wire()
     bare = f'pr-{number}'
 
     body = str(meta.get('body') or '')[:_SLUG_BODY_MAX]
@@ -213,32 +238,71 @@ def _goal(
         stored, _, slug = cache.read_text().partition('\n')
         if stored == key:  # review's own name for this PR: a goal by it is one we began
             logger.bind(goal=f'{bare}-{slug}', named='cached', path=str(cache)).info('review: goal')
-            return f'{bare}-{slug}'
+            return f'{bare}-{slug}', wire()
     agent = spec.agent
+    cancel = Event()
+    ask: Callable[[], str] = partial(
+        agent.run,
+        repo,
+        'review',
+        SLUG_PROMPT,
+        input=fed,
+        model=agent.small_model,
+        tools=Tools.NONE,
+        timeout=_SLUG_TIMEOUT,
+        strict=True,
+        cancel=cancel,
+    )
+    asked: Future[str] = Future()
+
+    def answer() -> None:
+        try:
+            asked.set_result(ask())
+        except BaseException as error:
+            asked.set_exception(error)
+
+    asking = Thread(target=answer, context=copy_context(), daemon=True)
+    asking.start()
+
+    def minted() -> str:
+        try:
+            reply = asked.result()
+        except RunError as error:
+            logger.bind(goal=bare, named='fallback', error=str(error)).warning('review: goal')
+            return bare
+        if (slug := _slug(reply, number)) is None:
+            logger.bind(goal=bare, named='fallback', reply=reply[:200]).warning('review: goal')
+            return bare
+        if (goal := f'{bare}-{slug}') in names:  # someone's own goal by that name: never adopt
+            logger.bind(goal=bare, named='fallback', taken=goal).warning('review: goal')
+            return bare
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(f'{key}\n{slug}')
+        except OSError as error:  # the name still stands; only a preview's promise is lost
+            logger.bind(error=str(error)).warning('review: slug not cached')
+        logger.bind(goal=goal, named='slug').info('review: goal')
+        return goal
+
     try:
-        reply = agent.run(
-            repo,
-            'review',
-            SLUG_PROMPT,
-            input=fed,
-            model=agent.small_model,
-            tools=Tools.NONE,
-            timeout=_SLUG_TIMEOUT,
-            strict=True,
-        )
-    except RunError as error:
-        logger.bind(goal=bare, named='fallback', error=str(error)).warning('review: goal')
-        return bare
-    if (slug := _slug(reply, number)) is None:
-        logger.bind(goal=bare, named='fallback', reply=reply[:200]).warning('review: goal')
-        return bare
-    if (goal := f'{bare}-{slug}') in names:  # someone's own goal by that name: never adopt it
-        logger.bind(goal=bare, named='fallback', taken=goal).warning('review: goal')
-        return bare
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(f'{key}\n{slug}')
-    logger.bind(goal=goal, named='slug').info('review: goal')
-    return goal
+        tracking = wire()
+        asked.exception()  # wait here, so an interrupt while the model answers is caught too
+    except BaseException:
+        cancel.set()  # Ctrl-C included: the run must not outlive the review
+        asking.join()
+        if not asked.exception():  # it had already answered: keep the name for the retry
+            minted()
+        raise
+    return minted(), tracking
+
+
+def _forget(cache: Path) -> None:
+    """
+    Drop a cached slug. One that can't be dropped is harmless: its goal now exists, and
+    an existing goal is found before the cache is read.
+    """
+    with suppress(OSError):
+        cache.unlink(missing_ok=True)
 
 
 def _goal_names(git: Git, worktrees_root: Path) -> set[str]:

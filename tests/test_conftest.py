@@ -7,6 +7,7 @@ from testfixtures.popen import MockPopen, Passthrough
 
 from chimera.agents.claude import Claude
 from chimera.archive import Archive
+from tests.cli import hide_host_git_config
 
 
 class TestNoRealHarness:
@@ -95,3 +96,31 @@ class TestNoHostLookups:
     def test_a_test_may_still_decide_it_itself(self, replace: Replacer) -> None:
         replace.in_module(shutil.which, lambda name: f'/opt/{name}')
         compare(shutil.which('fblog'), expected='/opt/fblog')
+
+
+class TestNoHostGitConfig:
+    def test_hides_config_a_host_supplies_by_file_or_environment(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        replace.in_environ('GIT_CONFIG_GLOBAL', str(tmpdir.write('global', '[a]\n\tfile = 1\n')))
+        replace.in_environ('GIT_CONFIG_SYSTEM', str(tmpdir.write('system', '[a]\n\tfile = 2\n')))
+        replace.in_environ('GIT_CONFIG_COUNT', '1')
+        replace.in_environ('GIT_CONFIG_KEY_0', 'a.counted')
+        replace.in_environ('GIT_CONFIG_VALUE_0', '3')
+        replace.in_environ('GIT_CONFIG_PARAMETERS', "'a.parameter'='4'")
+        hide_host_git_config(replace)
+        listed = subprocess.run(
+            ['git', 'config', '--list', '--show-scope'],
+            cwd=tmpdir.path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        compare(  # a vendor build's baked-in defaults carry no scope a user can set
+            [
+                line
+                for line in listed.stdout.split('\n')
+                if line.startswith(('system', 'global', 'command'))
+            ],
+            expected=[],
+        )

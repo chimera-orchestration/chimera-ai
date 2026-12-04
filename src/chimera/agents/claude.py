@@ -11,6 +11,8 @@ from dataclasses import replace
 from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
+from threading import Event
+from time import monotonic
 
 from loguru import logger
 
@@ -99,6 +101,97 @@ def _env_file_id(env: Mapping[str, str]) -> str | None:
     path = Path(env.get(ENV_FILE_VAR) or '')
     parent = path.parent
     return parent.name if parent.parent.name == ENV_FILE_PARENT and parent.name else None
+
+
+_CANCEL_POLL = 0.1  # seconds between looks at a run's cancel event
+_STOP_GRACE = 5.0
+"""
+Seconds a run gets to exit on SIGTERM before SIGKILL. Observed 2.1.333, eight trials
+(2026-12-01): ``claude -p`` exits 143 about 1.0s after SIGTERM and fires SessionEnd on the
+way, at any point in the run; SIGKILL fires nothing, leaving the session's archive row
+open until a lister or doctor reconciles it. SIGINT also ends it cleanly, but exits 0 —
+and a SIGTERM on top of a SIGINT (what Ctrl-C then :func:`_stop` amounts to) changes
+nothing. The table is in ``agent-docs/sessions.md``.
+"""
+
+
+class _Cancelled(Exception):
+    """
+    A headless run was stopped because its caller set ``cancel``.
+    """
+
+
+def _stop(process: subprocess.Popen[str], grace: float = _STOP_GRACE) -> None:
+    """
+    End ``process`` and reap it: SIGTERM, then SIGKILL if it outlives ``grace``.
+
+    Its pipes are drained while it leaves — a child with more to say than a pipe holds
+    would otherwise block on the write and sit out the whole grace, only to be killed.
+    Draining stops once the process itself is gone: a descendant that inherited the pipes
+    can hold them open long after, and nothing it says is wanted.
+    """
+    process.terminate()
+    deadline = monotonic() + grace
+    while (left := deadline - monotonic()) > 0:
+        try:
+            process.communicate(timeout=min(left, _CANCEL_POLL))
+        except subprocess.TimeoutExpired:
+            if process.poll() is None:
+                continue
+        return
+    process.kill()
+    process.wait()
+
+
+def _output(
+    argv: Sequence[str], cwd: Path, input: str, timeout: float | None, cancel: Event | None
+) -> str:
+    """
+    ``argv``'s stdout, as ``subprocess.run(check=True)`` would give it — plus ``cancel``.
+
+    Without ``cancel`` this is one ``communicate`` under ``timeout``. With it the wait is
+    sliced, so a caller that no longer wants the answer gets the process stopped
+    (:func:`_stop`) within :data:`_CANCEL_POLL` rather than left to finish a turn nobody
+    will read. A timeout or an interrupt stops it the same way.
+    """
+    if cancel is not None and cancel.is_set():
+        raise _Cancelled
+    deadline = None if timeout is None else monotonic() + timeout
+    with subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        feed: str | None = input
+        while True:
+            try:
+                stdout, stderr = process.communicate(
+                    feed, timeout=timeout if cancel is None else _CANCEL_POLL
+                )
+                break
+            except subprocess.TimeoutExpired as error:
+                feed = None  # already sent; communicate refuses it twice
+                cancelled = cancel is not None and cancel.is_set()
+                expired = cancel is None or (deadline is not None and monotonic() >= deadline)
+                if not (cancelled or expired):
+                    continue
+                _stop(process)
+                if cancelled:
+                    raise _Cancelled from None
+                if timeout is not None:
+                    error.timeout = timeout  # the caller's limit, not the last poll slice
+                raise
+            except BaseException:
+                _stop(process)
+                raise
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled  # an interrupted harness can exit 0 on half an answer
+        if returncode := process.poll():
+            raise subprocess.CalledProcessError(returncode, argv, stdout, stderr)
+    return stdout
 
 
 class Claude(Agent):
@@ -193,6 +286,7 @@ class Claude(Agent):
         tools: Tools = Tools.READONLY,
         timeout: float | None = None,
         strict: bool = False,
+        cancel: Event | None = None,
     ) -> str:
         """Run a one-shot headless claude session in ``cwd``; return its result text.
 
@@ -206,23 +300,19 @@ class Claude(Agent):
         is no session's address. A failure's reason is the envelope's own ``result`` when
         there is one (json mode reports there), else stderr's last line. Unless ``strict``, an envelope that doesn't parse degrades to raw
         stdout (logged) rather than failing a run that already happened. A binary that
-        won't start, a non-zero exit, an envelope flagged ``is_error`` or an exceeded
-        ``timeout`` raises :class:`RunError`, after an ``agent: run failed`` WARNING —
+        won't start, a non-zero exit, an envelope flagged ``is_error``, an exceeded
+        ``timeout`` or a set ``cancel`` (the process is stopped, see :func:`_stop`) raises
+        :class:`RunError`, after an ``agent: run failed`` WARNING —
         whether a failure needs attention is the caller's call, not the adapter's.
         """
         _refuse_reopening(tools, extra)
         argv = ['claude', *_print_args(extra, model, context, tools), *extra, prompt]
         failed = logger.bind(run=name, cwd=str(cwd))
         try:
-            result = subprocess.run(
-                argv,
-                cwd=cwd,
-                input=input,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=timeout,
-            )
+            stdout = _output(argv, cwd, input, timeout, cancel)
+        except _Cancelled:
+            failed.bind(cancelled=True).warning('agent: run failed')
+            raise RunError('claude run was cancelled') from None
         except subprocess.CalledProcessError as error:
             stderr = _tail(error.stderr)
             failed.bind(
@@ -237,14 +327,14 @@ class Claude(Agent):
             failed.bind(error=str(error)).warning('agent: run failed')
             raise RunError(f'claude could not be run: {error}') from error
         try:
-            envelope = json.loads(result.stdout)
+            envelope = json.loads(stdout)
             text = str(envelope['result'])
         except (json.JSONDecodeError, TypeError, KeyError):
             if strict:
-                failed.bind(stdout=_tail(result.stdout)).warning('agent: run failed')
+                failed.bind(stdout=_tail(stdout)).warning('agent: run failed')
                 raise RunError('claude answered without a result envelope') from None
             logger.bind(run=name).warning('agent: run envelope did not parse, raw stdout')
-            return result.stdout
+            return stdout
         if envelope.get('is_error'):
             failed.bind(result=_tail(text)).warning('agent: run failed')
             raise RunError(text.strip() or 'claude reported an error')

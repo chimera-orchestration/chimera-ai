@@ -84,9 +84,7 @@ def _add_goal(
             git('branch', '--no-track', goal_branch(goal, actor), base)
         else:
             worktree = worktree_path(worktrees_root, goal, actor)
-            git(
-                'worktree', 'add', '--no-track', '-b', goal_branch(goal, actor), str(worktree), base
-            )
+            git.worktree_add('--no-track', '-b', goal_branch(goal, actor), str(worktree), base)
             created.append(worktree)
     return created
 
@@ -111,7 +109,7 @@ def _checkout(repo: Path, branch: str, path: Path, frm: str | None, fetch: bool)
         fetch_origin_or_offline(git)
     if git.ref_exists(branch):
         path.parent.mkdir(parents=True, exist_ok=True)
-        git('worktree', 'add', str(path), branch)
+        git.worktree_add(str(path), branch)
         origin_ref = f'origin/{branch}'
         upstream = git('for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
         if not upstream and git.ref_exists(origin_ref):
@@ -122,9 +120,9 @@ def _checkout(repo: Path, branch: str, path: Path, frm: str | None, fetch: bool)
     path.parent.mkdir(parents=True, exist_ok=True)
     with git.ref_log('worktree add: refs', branch, start=start):
         if tracking is None:
-            git('worktree', 'add', '-b', branch, str(path), start)
+            git.worktree_add('-b', branch, str(path), start)
         else:
-            git('worktree', 'add', '--track', '-b', branch, str(path), tracking)
+            git.worktree_add('--track', '-b', branch, str(path), tracking)
     return path
 
 

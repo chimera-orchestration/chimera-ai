@@ -32,6 +32,7 @@ one looked new:
 | 2026-09-01 | **`claude` on the PATH** — `Agent.available()` really consults it, and `reconcile` warns and closes nothing when a harness can't be asked, so 21 lister tests passed locally and failed on push | `_stub_harness_binaries`, `_no_host_lookups` |
 | ongoing | **`fblog`, this repo's own git state and network, `~/.claude/settings.json`** | a hand-kept `_no_chimera_checkout` fixture in `tests/commands/doctor/test_doctor.py` |
 | 2026-09-01 | the host's **bash version** — typer probes it before emitting a completion script and branches on it (this box ships 3.2, a runner 5.x). Found by `_no_host_lookups` on the run that introduced it, not by CI | the test neutralises typer's probe |
+| 2026-12-01 | the host's **`checkout.workers`** — `Git.worktree_add` only chooses a worker count when the user has none, so its test failed under a bare `pytest` on a box that sets one (or injects it via `GIT_CONFIG_COUNT`, which `happy.sh` never pinned). Found in review, not CI | `_no_host_git_config` |
 
 The table is the point, and it is append-only: a new instance goes in a **new row here**,
 never in a fresh paragraph elsewhere. Four write-ups in four corners is what let the class
@@ -57,8 +58,10 @@ conftest cannot be walked past; a local stub protects only its own file.
   stubs are only ever found, never run — `_no_real_harness` refuses the spawn, and they exit
   non-zero if anything ever gets past it.
 - `_no_real_harness`, `_no_live_archive`, `_clear_workspace_env` — see *Mocking* below.
-- git config — pinned by `happy.sh`, not a fixture, because it is the environment pytest
-  inherits rather than anything a fixture can reach.
+- `_no_host_git_config` — points `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` at `/dev/null` and
+  drops `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` (what `git -c` hands everything it
+  spawns — a suite run under `git bisect run` or an alias), so a bare `pytest` is as blind to the machine's git config as
+  `happy.sh` (which still pins the first two, for anything that runs before a fixture can).
 
 **Not guarded, and so still live hazards**: `Path.home()` and anything read out of it, and
 the network. Both are neutralised by hand in the doctor tests and nowhere else — which is

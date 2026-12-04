@@ -14,6 +14,9 @@ Every chimera module uses this subclass (never ``giterator.Git`` directly), so
   ``ch`` indefinitely (:data:`SSH_COMMAND`, :data:`HTTP_TIMEOUTS`), injected via environment
   variables only when the user hasn't set them. Known limit: ``GIT_SSH_COMMAND`` outranks a
   user's ``core.sshCommand`` gitconfig, so that (rare) config is shadowed by our default.
+- **Parallel checkout** — :meth:`Git.worktree_add` is the one way a work tree gets
+  populated, so a big repo's launch isn't spent writing files one at a time
+  (:data:`PARALLEL_CHECKOUT`).
 """
 
 import os
@@ -34,6 +37,17 @@ and a mid-transfer dead peer in ~60s."""
 
 HTTP_TIMEOUTS = {'GIT_HTTP_LOW_SPEED_LIMIT': '1024', 'GIT_HTTP_LOW_SPEED_TIME': '30'}
 """Abort an HTTPS transfer crawling under 1KB/s for 30s, unless the user tuned their own."""
+
+PARALLEL_CHECKOUT = 'checkout.workers'
+"""
+The git setting :meth:`Git.worktree_add` turns up to one worker per core (``0``) when the
+user hasn't chosen a count. Git's default is a single worker, which makes populating a
+work tree the whole cost of a launch in a large repo: measured 2026-11-30 on a 64k-file,
+1.4 GB tree (14 cores, APFS SSD), ``git worktree add`` took 16-18s serial and ~8s parallel.
+Git itself stays serial under 100 files (``checkout.thresholdForParallelism``), so small
+repos pay nothing. Git's docs warn parallel can lose on spinning disks; that was not
+measured, and ``git config checkout.workers 1`` is the opt-out.
+"""
 
 _COMPLETION_VARS = ('_CH_COMPLETE', '_CHIMERA_COMPLETE')
 
@@ -136,6 +150,17 @@ class Git(GiteratorGit):
         return super().__call__(*command, env=_env(os.environ, env), cwd=cwd or self.path)
 
     git = __call__
+
+    def worktree_add(self, *args: str) -> str:
+        """
+        ``git worktree add``, populating the new work tree on every core unless the user
+        has set their own :data:`PARALLEL_CHECKOUT`.
+        """
+        try:
+            self('config', '--get', PARALLEL_CHECKOUT)
+        except GitError:  # unset: ours to choose
+            return self('-c', f'{PARALLEL_CHECKOUT}=0', 'worktree', 'add', *args)
+        return self('worktree', 'add', *args)
 
     def ref_exists(self, ref: str) -> bool:
         try:

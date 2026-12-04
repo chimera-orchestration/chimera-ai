@@ -16,7 +16,7 @@ from chimera.agents.registry import AGENTS
 from chimera.archive import Archive
 from chimera.identity import current_session
 from chimera.commands.init import init
-from tests.cli import Command, Run, full_capture
+from tests.cli import Command, Run, full_capture, hide_host_git_config
 
 
 @pytest.fixture()
@@ -185,6 +185,11 @@ def _no_live_archive(tmpdir: TempDir, replace: Replacer) -> None:
         return real(cls, path)
 
     replace.on_class(Archive.open, classmethod(guarded))
+
+
+@pytest.fixture(autouse=True)
+def _no_host_git_config(replace: Replacer) -> None:
+    hide_host_git_config(replace)  # a bare pytest run, without happy.sh's pin
 
 
 @pytest.fixture(autouse=True)

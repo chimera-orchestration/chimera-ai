@@ -81,5 +81,5 @@ def ensure_worktree(git: Git, worktrees_root: Path, goal: str) -> Path:
     worktree = worktree_path(worktrees_root, goal, AGENT)
     if worktree.resolve() not in registered_worktrees(git):
         worktrees_root.mkdir(parents=True, exist_ok=True)
-        git('worktree', 'add', str(worktree), branch(goal, AGENT))
+        git.worktree_add(str(worktree), branch(goal, AGENT))
     return worktree
