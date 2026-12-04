@@ -240,6 +240,15 @@ def test_sessions_can_be_narrowed_by_workspace_and_actor(archive: Archive) -> No
     assert [s.native_id for s in archive.sessions(workspace='lycia', actor='agent')] == ['a']
 
 
+def test_sessions_can_be_narrowed_by_address(archive: Archive) -> None:
+    # a replacement lists every session that ever held its address — never one that
+    # merely sat in the same worktree, which a hand-launched claude does too
+    archive.record_session(make_session('a', address='p@g@agent', project='p', goal='g'))
+    archive.record_session(make_session('b', project='p', goal='g'))
+    archive.record_session(make_session('c', address='p@other@agent', project='p'))
+    compare([s.native_id for s in archive.sessions(address='p@g@agent')], expected=['a'])
+
+
 def test_active_sessions_are_the_ones_not_yet_ended(archive: Archive) -> None:
     archive.record_session(make_session('live', status='running'))
     archive.record_session(make_session('done', status='done', ended_at=NOON + timedelta(hours=1)))

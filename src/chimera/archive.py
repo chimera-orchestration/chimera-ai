@@ -319,12 +319,15 @@ class Archive:
         project: str | None = None,
         goal: str | None = None,
         actor: str | None = None,
+        address: str | None = None,
         active: bool | None = None,
     ) -> list[ArchiveSession]:
         """Sessions matching every axis given, oldest first.
 
         Each keyword narrows the result; omit one to leave that axis unconstrained.
-        ``active=True`` keeps only sessions not yet ended, ``active=False`` only ended ones.
+        ``address`` is the claim, not geography: it finds every session that held it,
+        and none that merely sat where it did. ``active=True`` keeps only sessions not
+        yet ended, ``active=False`` only ended ones.
         """
         where, params = _filters(
             platform=platform,
@@ -332,6 +335,7 @@ class Archive:
             project=project,
             goal=goal,
             actor=actor,
+            address=address,
             active=active,
         )
         rows = self._db.execute(
@@ -872,6 +876,7 @@ def _filters(
     project: str | None,
     goal: str | None,
     actor: str | None,
+    address: str | None,
     active: bool | None,
 ) -> tuple[str, list[str]]:
     """Build the ``WHERE`` clause and params for :meth:`Archive.sessions` from set axes."""
@@ -883,6 +888,7 @@ def _filters(
         ('project', project),
         ('goal', goal),
         ('actor', actor),
+        ('address', address),
     ):
         if value is not None:
             clauses.append(f'{column}=?')
