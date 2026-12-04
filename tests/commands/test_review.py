@@ -1,16 +1,20 @@
+import json
 import os
 import subprocess
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from threading import Event
 from pathlib import Path
 from string import Template
 
 import pytest
 from giterator import GitError
 from giterator.testing import Repo
+from loguru import logger
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 from testfixtures.loguru import LoguruSource
 from testfixtures.mock import Mock
-from testfixtures.popen import MockPopen
+from testfixtures.popen import MockPopen, PopenBehaviour
 
 import chimera.__main__ as main
 from chimera.commands import review as review_mod
@@ -19,6 +23,7 @@ from chimera.dry import Dry
 from chimera.commands.agent import agent
 from chimera.commands.prompt import PACKAGED, REVIEW_STEP
 from chimera.commands.review import (
+    ACCEPTED,
     GUARDRAIL,
     _PR_FIELDS,
     _check_pr_repo,
@@ -35,6 +40,7 @@ from chimera.commands.review import (
     _goal_names,
     _markers,
     _slug,
+    _slug_cache,
     review,
 )
 from chimera.config import UserError
@@ -42,7 +48,15 @@ from chimera.git import Git, sibling_url
 from chimera.commands.worktree.add import add
 from chimera.worktrees import ACTORS, worktree_dirs
 from chimera.agents import RunError, Tools
-from tests.cli import Command, HeadlessRun, action_logs, capture_runs, register_other_harness
+from chimera.agents.claude import Claude
+from tests.cli import (
+    Command,
+    HeadlessRun,
+    action_logs,
+    capture_runs,
+    mock_programs,
+    register_other_harness,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -250,11 +264,11 @@ def test_review_logs_the_goal_refs(tmpdir: TempDir, replace: Replacer) -> None:
     with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1')
     log.check(
-        ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'error': 'no model in tests'}),
         (
             'review: tracking',
             {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'},
         ),
+        ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'error': 'no model in tests'}),
         ('review: marked', {'branches': ['pr-1/human', 'pr-1/agent'], 'pr': 1}),
         (
             'review: refs',
@@ -322,6 +336,166 @@ class TestGoalName:
         assert Git(repo).ref_exists('refs/heads/pr-1-fix-flaky-tests/human')
         compare(named, expected=[('proj@pr-1-fix-flaky-tests@agent', 'pr-1-fix-flaky-tests')])
 
+    def test_the_model_names_it_while_the_pr_is_fetched(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        _stub_agent(replace)
+        naming, fetching = Event(), Event()
+        overlapped: list[bool] = []
+
+        def run(self: Claude, *args: object, **kw: object) -> str:
+            naming.set()
+            overlapped.append(fetching.wait(5))
+            return 'fix-the-thing'
+
+        def wire(git: Git, repo: Path, meta: dict[str, object], dry: Dry) -> str:
+            fetching.set()
+            overlapped.append(naming.wait(5))
+            return _wire_tracking(git, repo, meta, dry)
+
+        replace.on_class(Claude.run, run)
+        replace.in_module(_wire_tracking, wire, module=review_mod)
+        result = review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', launch=False)
+        compare(overlapped, expected=[True, True])
+        compare(
+            result,
+            expected=ReviewResult(
+                'pr-1-fix-the-thing', 1, tmpdir / 'wt' / 'pr-1-fix-the-thing@agent'
+            ),
+        )
+
+    def test_a_fetch_that_fails_cancels_the_model_run(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        naming = Event()
+        cancelled: list[bool] = []
+
+        def run(self: Claude, *args: object, cancel: Event, **kw: object) -> str:
+            naming.set()
+            cancelled.append(cancel.wait(5))
+            raise RunError('claude run was cancelled')
+
+        def wire(git: Git, repo: Path, meta: dict[str, object], dry: Dry) -> str:
+            assert naming.wait(5)
+            raise UserError('origin is unreachable')
+
+        replace.on_class(Claude.run, run)
+        replace.in_module(_wire_tracking, wire, module=review_mod)
+        with ShouldRaise(UserError('origin is unreachable')):
+            review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', launch=False)
+        compare(cancelled, expected=[True])  # told to stop, and waited for, before the raise
+        compare(_goal_names(Git(repo), tmpdir / 'wt'), expected=set())
+
+    def test_an_interrupt_after_the_fetch_cancels_the_model_run(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        cancelled: list[bool] = []
+
+        def run(self: Claude, *args: object, cancel: Event, **kw: object) -> str:
+            cancelled.append(cancel.wait(5))
+            raise RunError('claude run was cancelled')
+
+        def interrupted(self: Future[str], timeout: float | None = None) -> None:
+            raise KeyboardInterrupt()
+
+        replace.on_class(Claude.run, run)
+        replace.on_class(Future.exception, interrupted)
+        with ShouldRaise(KeyboardInterrupt()):
+            review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', launch=False)
+        compare(cancelled, expected=[True])
+
+    def test_a_name_the_model_gave_survives_a_failed_fetch(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        named = Event()
+
+        def run(self: Claude, *args: object, **kw: object) -> str:
+            named.set()
+            return 'fix-the-thing'
+
+        def wire(git: Git, repo: Path, meta: dict[str, object], dry: Dry) -> str:
+            assert named.wait(5)
+            raise UserError('origin is unreachable')
+
+        replace.on_class(Claude.run, run)
+        with Replacer() as failing:
+            failing.in_module(_wire_tracking, wire, module=review_mod)
+            with ShouldRaise(UserError('origin is unreachable')):
+                review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', launch=False)
+        runs = capture_runs(replace, 'a-different-name')  # the retry must not ask again
+        result = review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', launch=False)
+        compare(
+            result,
+            expected=ReviewResult(
+                'pr-1-fix-the-thing', 1, tmpdir / 'wt' / 'pr-1-fix-the-thing@agent'
+            ),
+        )
+        compare(runs, expected=[])
+
+    def test_a_name_that_cannot_be_kept_never_hides_the_fetch_failure(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        named = Event()
+        (_slug_cache(Git(repo), 1).parent.parent).write_text('in the way of the cache dir')
+
+        def run(self: Claude, *args: object, **kw: object) -> str:
+            named.set()
+            return 'fix-the-thing'
+
+        def wire(git: Git, repo: Path, meta: dict[str, object], dry: Dry) -> str:
+            assert named.wait(5)
+            raise UserError('origin is unreachable')
+
+        replace.on_class(Claude.run, run)
+        replace.in_module(_wire_tracking, wire, module=review_mod)
+        with LogCapture(LoguruSource(('message',), level='WARNING')) as log:
+            with ShouldRaise(UserError('origin is unreachable')):
+                review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', launch=False)
+        log.check('review: slug not cached')
+
+    def test_a_name_that_cannot_be_kept_still_names_the_review(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        (_slug_cache(Git(repo), 1).parent.parent).write_text('in the way of the cache dir')
+        capture_runs(replace, 'fix-the-thing')
+        with LogCapture(LoguruSource(('message',), level='WARNING')) as log:
+            result = review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', launch=False)
+        compare(
+            result,
+            expected=ReviewResult(
+                'pr-1-fix-the-thing', 1, tmpdir / 'wt' / 'pr-1-fix-the-thing@agent'
+            ),
+        )
+        log.check('review: tracking', 'review: slug not cached')
+
+    def test_the_models_run_logs_under_the_commands_context(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+
+        def run(self: Claude, *args: object, **kw: object) -> str:
+            logger.info('agent: run')
+            return 'fix-the-thing'
+
+        replace.on_class(Claude.run, run)
+        with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
+            with logger.contextualize(goal='from-the-command'):
+                review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', dry=Dry(True))
+        assert ('agent: run', {'goal': 'from-the-command'}) in log.actual()
+
     def test_the_spec_harness_names_it(self, tmpdir: TempDir, replace: Replacer) -> None:
         repo, head = _cloned(tmpdir)
         _stub_meta(replace, _meta(head))
@@ -359,12 +533,12 @@ class TestGoalName:
         compare(result, expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'))
         log.check(
             (
-                'review: goal',
-                {'goal': 'pr-1', 'named': 'fallback', 'reply': 'Sure! How about: fix-the-thing'},
-            ),
-            (
                 'review: tracking',
                 {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'},
+            ),
+            (
+                'review: goal',
+                {'goal': 'pr-1', 'named': 'fallback', 'reply': 'Sure! How about: fix-the-thing'},
             ),
             ('review: marked', {'branches': ['pr-1/human', 'pr-1/agent'], 'pr': 1}),
             (
@@ -481,11 +655,11 @@ class TestGoalName:
             result = review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', launch=False)
         compare(result, expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'))
         log.check(
-            ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'taken': 'pr-1-fix-the-thing'}),
             (
                 'review: tracking',
                 {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'},
             ),
+            ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'taken': 'pr-1-fix-the-thing'}),
             ('review: marked', {'branches': ['pr-1/human', 'pr-1/agent'], 'pr': 1}),
             (
                 'review: refs',
@@ -1034,6 +1208,91 @@ class TestPrArgument:
             expected=url,
         )
 
+    @pytest.mark.parametrize('pr', ['123', '#123', ' 123 '])
+    def test_number_forms_yield_the_number(self, tmpdir: TempDir, pr: str) -> None:
+        compare(_pr_argument(Git(Repo.make(tmpdir / 'r').path), pr, 'proj'), expected='123')
+
+    @pytest.mark.parametrize(
+        'pr',
+        [
+            'https://github.com/o/r/pull/123',
+            'http://github.com/o/r/pull/123',
+            'github.com/o/r/pull/123',
+            'www.github.com/o/r/pull/123',
+            'https://www.github.com/o/r/pull/123',
+            'GitHub.com/o/r/pull/123',
+            'github.com/o/r/pull/123/',
+            'github.com/o/r/pull/123/files',
+            'github.com/o/r/pull/123/commits/0123abc',
+            'github.com/o/r/pull/123?diff=split',
+            'https://github.com/o/r/pull/123/files?w=1#diff-abc',
+            'github.com/o/r/pull/123#issuecomment-9',
+        ],
+    )
+    def test_github_url_forms_yield_one_canonical_url(self, tmpdir: TempDir, pr: str) -> None:
+        # no origin at all: a github URL names its own repo
+        compare(
+            _pr_argument(Git(Repo.make(tmpdir / 'r').path), pr, 'proj'),
+            expected='https://github.com/o/r/pull/123',
+        )
+
+    def test_owner_and_repo_keep_their_case(self, tmpdir: TempDir) -> None:
+        compare(
+            _pr_argument(
+                Git(Repo.make(tmpdir / 'r').path),
+                'github.com/Tesseract-Energy/monorepo/pull/40625',
+                'proj',
+            ),
+            expected='https://github.com/Tesseract-Energy/monorepo/pull/40625',
+        )
+
+    def test_schemeless_review_tool_url_yields_the_number(self, tmpdir: TempDir) -> None:
+        git = _repo_with_origin(tmpdir, 'https://github.com/o/r.git')
+        compare(_pr_argument(git, 'reviewable.io/reviews/o/r/123', 'proj'), expected='123')
+
+    @pytest.mark.parametrize(
+        'pr',
+        [
+            '',
+            'my-branch',
+            'feature/thing',
+            '#abc',
+            '12a',
+            'github.com/o/r',
+            'github.com/o/r/issues/123',
+            'https://github.com/o/r/pull/',
+            'ssh://github.com/o/r/pull/123',
+        ],
+    )
+    def test_anything_else_refuses_naming_the_accepted_forms(
+        self, tmpdir: TempDir, pr: str
+    ) -> None:
+        git = _repo_with_origin(tmpdir, 'https://github.com/o/r.git')
+        with ShouldRaise(UserError(f"'{pr}' isn't a pull request — pass {ACCEPTED}.")):
+            _pr_argument(git, pr, 'proj')
+
+    def test_schemeless_url_reaches_gh_as_a_url(self, tmpdir: TempDir, replace: Replacer) -> None:
+        repo, head = _cloned(tmpdir)
+        meta = _meta(head)
+        Popen = mock_programs(
+            replace, gh=lambda argv, **kw: PopenBehaviour(stdout=json.dumps(meta).encode())
+        )
+        compare(
+            review(
+                repo,
+                tmpdir / 'wt',
+                'proj',
+                tmpdir / 'prompts',
+                'github.com/o/r/pull/1',
+                launch=False,
+            ),
+            expected=ReviewResult('pr-1', 1, tmpdir / 'wt' / 'pr-1@agent'),
+        )
+        compare(
+            Popen.ran('gh'),
+            expected=[['gh', 'pr', 'view', 'https://github.com/o/r/pull/1', '--json', _PR_FIELDS]],
+        )
+
     def test_reviewable_url_yields_the_number(self, tmpdir: TempDir) -> None:
         git = _repo_with_origin(tmpdir, 'git@github.com:Tesseract-Energy/python_monorepo.git')
         with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
@@ -1145,8 +1404,8 @@ def test_review_dry_wires_nothing(tmpdir: TempDir, replace: Replacer) -> None:
         expected=['+refs/heads/*:refs/remotes/origin/*'],
     )
     log.check(  # the tracking decision is read-only and still runs (and logs) under --dry…
-        ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'error': 'no model in tests'}),
         ('review: tracking', {'tracking': 'origin/pr/1', 'reason': 'head branch not on origin'}),
+        ('review: goal', {'goal': 'pr-1', 'named': 'fallback', 'error': 'no model in tests'}),
     )  # …but nothing mutated, so no 'review: refs' line follows it
 
 

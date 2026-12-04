@@ -2,6 +2,7 @@ import os
 from collections.abc import Callable, Sequence
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from secrets import token_hex
 
 import pytest
@@ -63,6 +64,7 @@ def _stub_run(
         tools: Tools = Tools.READONLY,
         timeout: float | None = None,
         strict: bool = False,
+        cancel: Event | None = None,
     ) -> str:
         calls.append(
             {
