@@ -232,13 +232,16 @@ def checkout_here(git: Git, branch_name: str, into: Path, log_as: str) -> Checko
 
 
 _PATHSPEC_LIMIT = 60_000
-"""Total pathspec bytes above which the squash search stops scoping by path and replays
+"""
+Total pathspec bytes above which the squash search stops scoping by path and replays
 base's whole history: pathspecs ride argv (``git log`` has no ``--pathspec-from-file``),
-and a branch touching enough files would overflow the OS argument limit."""
+and a branch touching enough files would overflow the OS argument limit.
+"""
 
 
 def _patch_ids(diffs: bytes) -> set[str]:
-    """The set of patch-ids in a (possibly multi-commit) diff, one per commit it contains.
+    """
+    The set of patch-ids in a (possibly multi-commit) diff, one per commit it contains.
 
     Bytes in: diff text splices in blob content, which is never guaranteed UTF-8.
     """

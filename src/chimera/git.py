@@ -162,7 +162,8 @@ class Git(GiteratorGit):
         logger.bind(git_cwd=str(cwd)).debug(shlex.join(('git', *command)))
 
     def raw(self, *command: str) -> bytes:
-        """Run a git command, returning its stdout as raw bytes.
+        """
+        Run a git command, returning its stdout as raw bytes.
 
         For output that splices blob content in (``log -p``, ``diff``) or ``-z`` file names:
         git never transcodes, so none of that is guaranteed UTF-8 — decoding it crashes on
