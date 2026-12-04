@@ -61,6 +61,11 @@ quote-style = "preserve"
 
 [tool.pytest.ini_options]
 addopts = "-v"
+# a leak warned from a finaliser reaches pytest as an unraisable exception, so both must fail
+filterwarnings = [
+  "error::ResourceWarning",
+  "error::pytest.PytestUnraisableExceptionWarning",
+]
 
 [tool.coverage.run]
 source = ["chimera", "tests"]
