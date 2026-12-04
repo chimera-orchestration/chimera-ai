@@ -46,7 +46,9 @@ def live(worktree: Path) -> list[AgentSession]:
     return [session for harness in AGENTS.values() for session in harness.live(worktree)]
 
 
-def stop(worktree: Path, dry: Dry = Dry(), timeout: float = 10.0) -> list[AgentSession]:
+def stop(
+    worktree: Path, dry: Dry = Dry(), timeout: float = 10.0, *, idle_only: bool = False
+) -> list[AgentSession]:
     """Stop every live agent session in the worktree, through its own harness.
 
     The polite kill for work that's over — a session's committed work is already on its
@@ -60,17 +62,26 @@ def stop(worktree: Path, dry: Dry = Dry(), timeout: float = 10.0) -> list[AgentS
     it, so a stop actually sticks instead of being silently respawned. Under ``dry`` the
     discovery runs but nothing is stopped. Returns the sessions that were (or would be)
     stopped.
+
+    ``idle_only`` is for a caller that decided to stop *because* the sessions were idle:
+    the registry is asked again here, and a session that has since gone mid-turn refuses
+    the whole worktree before any signal is sent.
     """
     if not worktree.is_dir():
         raise UserError(f'no worktree at {worktree} — check the goal (-g) and actor (-a)')
     pairs = [
         (harness, session) for harness in AGENTS.values() for session in harness.live(worktree)
     ]
-    for harness, session in pairs:
+    for _, session in pairs:
+        if idle_only and not session.idle:
+            raise UserError(
+                f'{session.name} is {session.status}, no longer idle — re-run once it is'
+            )
         if session.pid is None:
             raise UserError(
                 f'{session.name} reports no pid — stop it from its own harness, then re-run'
             )
+    for harness, session in pairs:
         dry(harness.stop, session, timeout)
     return [session for _, session in pairs]
 

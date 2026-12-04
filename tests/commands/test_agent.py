@@ -1503,6 +1503,32 @@ def test_stop_refuses_a_session_that_will_not_die(tmpdir: TempDir, replace: Repl
             proc.kill()
 
 
+def test_stop_idle_only_refuses_a_session_gone_busy(tmpdir: TempDir, replace: Replacer) -> None:
+    session = replace_field(_session_with(os.getpid(), tmpdir.path), status='busy')  # us
+    replace.on_class(Claude.live, lambda self, cwd=None: [session])
+    with ShouldRaise(UserError('p@g@agent is busy, no longer idle — re-run once it is')):
+        stop(tmpdir.path, idle_only=True)
+
+
+def test_stop_idle_only_refuses_before_signalling_any(tmpdir: TempDir, replace: Replacer) -> None:
+    pid = _orphan_sleeper()
+    idle = _session_with(pid, tmpdir.path, 'idler')
+    busy = replace_field(_session_with(os.getpid(), tmpdir.path), status='busy')
+    replace.on_class(Claude.live, lambda self, cwd=None: [idle, busy])
+    try:
+        with ShouldRaise(UserError('p@g@agent is busy, no longer idle — re-run once it is')):
+            stop(tmpdir.path, idle_only=True)
+        os.kill(pid, 0)  # the idle one was left running too
+    finally:
+        os.kill(pid, signal.SIGKILL)
+
+
+def test_stop_idle_only_stops_the_idle(tmpdir: TempDir, replace: Replacer) -> None:
+    session = _session_with(os.getpid(), tmpdir.path)
+    replace.on_class(Claude.live, lambda self, cwd=None: [session])
+    compare(stop(tmpdir.path, Dry(True), idle_only=True), expected=[session])
+
+
 def test_stop_dry_signals_nothing(tmpdir: TempDir, replace: Replacer) -> None:
     session = _session_with(os.getpid(), tmpdir.path)  # us: a signal would be very visible
     replace.on_class(Claude.live, lambda self, cwd=None: [session])

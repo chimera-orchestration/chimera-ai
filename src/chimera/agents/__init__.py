@@ -25,6 +25,12 @@ from loguru import logger
 from chimera.config import UserError
 from chimera.processes import process_create_time, same_process
 
+IDLE = 'idle'
+"""
+The status an adapter reports for a session waiting on input between turns. Every
+other status — ``busy``, or ``?`` when the harness said nothing — reads as mid-turn.
+"""
+
 STARTUP, RESUME, BRANCHED = 'startup', 'resume', 'branched'
 """What :meth:`Agent.lifecycle` may answer — chimera's vocabulary, not any harness's.
 ``BRANCHED`` is the one that carries weight: a session split off another inherits an
@@ -92,6 +98,14 @@ class AgentSession:
     def short(self) -> str:
         """The display form of the id: its leading 8-char block."""
         return self.id[:8]
+
+    @property
+    def idle(self) -> bool:
+        """
+        Whether the harness reports the session waiting between turns: the registry's own
+        status, the same one ``ch agent ls`` shows — read for free, never by asking the agent.
+        """
+        return self.status == IDLE
 
     @property
     def detail(self) -> str:

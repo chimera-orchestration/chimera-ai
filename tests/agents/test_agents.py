@@ -99,3 +99,13 @@ def test_a_harness_is_available_unless_its_adapter_says_otherwise() -> None:
     # the base class's default, reached past Claude's override: an adapter with no way of
     # being unreachable never blocks reconciliation, while one that knows better can
     assert Agent.available(Claude())
+
+
+def test_idle_is_the_registry_saying_it_waits_between_turns() -> None:
+    assert AgentSession('i', 'n', 'idle', Path('/w'), None).idle
+    assert not AgentSession('i', 'n', 'busy', Path('/w'), None).idle
+
+
+def test_a_status_the_harness_did_not_report_is_never_idle() -> None:
+    # '?' is AgentSession's absent-status fallback: unknown must read as mid-turn
+    assert not AgentSession('i', 'n', '?', Path('/w'), None).idle
