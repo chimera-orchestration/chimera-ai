@@ -1477,7 +1477,7 @@ def test_stop_refuses_a_pidless_session(tmpdir: TempDir, replace: Replacer) -> N
 
 
 def test_stop_refuses_a_session_that_will_not_die(tmpdir: TempDir, replace: Replacer) -> None:
-    proc = subprocess.Popen(
+    with subprocess.Popen(  # exiting closes the stdout pipe and reaps the child
         [
             sys.executable,
             '-c',
@@ -1487,21 +1487,20 @@ def test_stop_refuses_a_session_that_will_not_die(tmpdir: TempDir, replace: Repl
             'time.sleep(60)',
         ],
         stdout=subprocess.PIPE,
-    )
-    assert proc.stdout is not None
-    proc.stdout.readline()  # the handler is installed
-    replace.on_class(Claude.live, lambda self, cwd=None: [_session_with(proc.pid, tmpdir.path)])
-    try:
-        with ShouldRaise(
-            UserError(
-                f'p@g@agent (pid {proc.pid}) is still running 0.2s after SIGTERM — '
-                f'kill it by hand, then re-run'
-            )
-        ):
-            stop(tmpdir.path, timeout=0.2)
-    finally:
-        proc.kill()
-        proc.wait()
+    ) as proc:
+        assert proc.stdout is not None
+        proc.stdout.readline()  # the handler is installed
+        replace.on_class(Claude.live, lambda self, cwd=None: [_session_with(proc.pid, tmpdir.path)])
+        try:
+            with ShouldRaise(
+                UserError(
+                    f'p@g@agent (pid {proc.pid}) is still running 0.2s after SIGTERM — '
+                    f'kill it by hand, then re-run'
+                )
+            ):
+                stop(tmpdir.path, timeout=0.2)
+        finally:
+            proc.kill()
 
 
 def test_stop_dry_signals_nothing(tmpdir: TempDir, replace: Replacer) -> None:
