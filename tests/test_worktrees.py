@@ -196,6 +196,29 @@ def _branched_then_advanced(repo: Repo) -> Repo:
     return repo
 
 
+def _git_outputs(replace: Replacer) -> list[bytes]:
+    """
+    Every output :class:`Git` hands back to this process from now on, as bytes.
+    """
+    outputs: list[bytes] = []
+    call, raw = Git.__call__, Git.raw
+
+    def spy_call(
+        self: Git, *command: str, env: dict[str, str] | None = None, cwd: Path | None = None
+    ) -> str:
+        out = call(self, *command, env=env, cwd=cwd)
+        outputs.append(out.encode())
+        return out
+
+    def spy_raw(self: Git, *command: str) -> bytes:
+        outputs.append(out := raw(self, *command))
+        return out
+
+    replace.on_class(Git.__call__, spy_call)
+    replace.on_class(Git.raw, spy_raw)
+    return outputs
+
+
 class TestIsMerged:
     def test_ancestor_of_base(self, git_repo: Repo) -> None:
         git = Git(git_repo.path)
@@ -352,15 +375,20 @@ class TestIsMerged:
             ),
         )
 
-    def test_squash_merge_when_base_history_carries_non_utf8(self, tmpdir: TempDir) -> None:
-        # unrelated latin-1 content landing on main must never crash the containment check
+    def test_squash_merge_keeps_base_history_out_of_this_process(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        # a busy base's unrelated history, latin-1 and cp1252 included, must neither crash
+        # the check nor be read at all: on a monorepo that history runs to tens of megabytes
         repo = _branched_then_advanced(Repo.make(tmpdir / 'r'))
-        (repo.path / 'legacy.csv').write_bytes(b'M\xf6tley Cr\xfce\n')
+        (repo.path / 'legacy.csv').write_bytes(b'M\xf6tley Cr\xfce \x93unrelated\x94\n')
         repo('add', 'legacy.csv')
         repo('commit', '-qm', 'latin-1 export')
         repo('merge', '-q', '--squash', 'feature')
         repo('commit', '-qm', 'squash feature')
+        outputs = _git_outputs(replace)
         assert is_merged(Git(repo.path), 'feature', 'main')
+        assert not [out for out in outputs if b'unrelated' in out]
 
     def test_squash_merge_of_non_utf8_content(self, tmpdir: TempDir) -> None:
         # the branch's own diff is latin-1, so the patch text itself can't be decoded
