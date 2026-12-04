@@ -254,6 +254,25 @@ because a spawned session is served by a pooled worker holding the daemon's envi
 real `$CHIMERA_WORKSPACE`), so its hooks write to the live archive. The launch is the only place
 this can be stopped.
 
+## Leaks fail the suite
+
+`pyproject.toml` escalates `ResourceWarning` *and* `PytestUnraisableExceptionWarning` to errors.
+Both, because a leak is warned from a finaliser, which Python reports as an unraisable
+exception that pytest re-warns; `error::ResourceWarning` alone left every leak green.
+
+**The failing test is rarely the leaking one.** The warning fires when the collector finalises
+the object, i.e. in whichever test is running then, or at session end (CPython 3.14 frees an
+unclosed `sqlite3.Connection` only by cyclic GC). Three tests were blamed for one connection
+opened in `TestMigration`. To find the opener, override the filter and ask for the allocation
+site: `PYTHONTRACEMALLOC=20 uv run pytest -W always::ResourceWarning …`, plus a throwaway
+`-p` plugin calling `gc.collect()` after each test's call and teardown so each warning lands
+on its own test.
+
+Close at the source, never filter: `with`/`contextlib.closing` for a connection, `Popen` as a
+context manager (closes its pipes and reaps), and teardown in the fixture that opened it.
+That includes anything a fixture's `Replacer` swaps back: restoring loguru's handlers doesn't
+stop the sinks added meanwhile (`logger.remove()` first).
+
 ## Fixture return types
 
 yield-based fixtures return `Iterator[T]` — not `Generator[T, None, None]` (verbose) or `Iterable[T]` (too broad):
