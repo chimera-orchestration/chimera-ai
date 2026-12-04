@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def frozen_clock(replace: Replacer) -> None:
 
 
 @pytest.fixture()
-def sink(tmpdir: TempDir, replace: Replacer) -> Path:
+def sink(tmpdir: TempDir, replace: Replacer) -> Iterator[Path]:
     """A real workspace with the file sink isolated: configure() writes here, and loguru's
     handlers and default extra (the caller identity) are restored afterwards so neither
     leaks into other tests."""
@@ -45,7 +46,9 @@ def sink(tmpdir: TempDir, replace: Replacer) -> Path:
     core = getattr(logger, '_core')  # no typed helper fits an instance attribute
     replace(target=core.handlers, container=core, name='handlers', replacement={})
     replace(target=core.extra, container=core, name='extra', replacement={})
-    return ws
+    yield ws
+    # restoring the handlers drops configure()'s file sink unstopped (https://github.com/simplistix/testfixtures/issues/284)
+    logger.remove()
 
 
 def _start() -> dict[str, object]:
