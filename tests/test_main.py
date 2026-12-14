@@ -99,6 +99,15 @@ class TestStripRestrictedCommands:
         _strip_restricted_commands(command)
         assert 'logtail' not in command.commands  # …absent for any AI session
 
+    def test_leaves_a_session_waiting_for_mail_not_following_it(self) -> None:
+        # a follow only ends by Ctrl-C, so a session can only watch under a monitor — which
+        # expires, costing a model turn every quiet half-hour, and outlives the session
+        command = cast(TyperGroup, get_command(app))
+        _strip_restricted_commands(command)
+        msg = cast(TyperGroup, _leaf(command, 'msg'))
+        assert 'watch' not in msg.commands
+        assert 'wait' in msg.commands
+
     def test_leaves_the_rest_of_the_tree_alone(self) -> None:
         command = get_command(app)
         before = {path for path, _ in leaves(command)}
@@ -213,7 +222,7 @@ class TestStripToRole:
         )
         compare(
             set(cast(TyperGroup, _leaf(tree, 'msg')).commands),
-            expected={'ls', 'send', 'inbox', 'thread', 'ack', 'defer', 'drain', 'watch'},
+            expected={'ls', 'send', 'inbox', 'thread', 'ack', 'defer', 'drain', 'wait'},
         )
         compare(
             set(cast(TyperGroup, _leaf(tree, 'hook')).commands),
@@ -234,7 +243,7 @@ class TestStripToRole:
         )
         compare(
             set(cast(TyperGroup, _leaf(tree, 'msg')).commands),
-            expected={'ls', 'send', 'inbox', 'thread', 'ack', 'defer', 'drain', 'watch'},
+            expected={'ls', 'send', 'inbox', 'thread', 'ack', 'defer', 'drain', 'wait'},
         )
         compare(
             set(cast(TyperGroup, _leaf(tree, 'hook')).commands),

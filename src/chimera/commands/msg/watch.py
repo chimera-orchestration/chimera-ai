@@ -1,9 +1,11 @@
-"""``ch msg watch`` — the wake-up feed: one line per message newly appearing in an inbox.
+"""
+``ch msg watch`` — a human's feed: one line per message newly appearing in an inbox.
 
 Strictly read-only: it never claims (drains), marks or moves a message, so any number of
-watchers run beside the delivery hook without stealing its mail. Run it under a harness
-monitor so a new line wakes an idle session — one message per line, flushed as it lands,
-is the contract. The inbox (``new/`` + ``cur/``) is polled each ``interval`` seconds: a
+watchers run beside the delivery hook without stealing its mail. One message per line,
+flushed as it lands, is the contract. It is human-only (``RESTRICTED_COMMANDS``): a follow
+ends only at Ctrl-C, so a session could only run it under a harness monitor, which
+expires and outlives the session — a session waits with ``ch msg wait`` instead. The inbox (``new/`` + ``cur/``) is polled each ``interval`` seconds: a
 mailbox is two small directories, so this stays cheap without a filesystem-watch
 dependency, and a message another process drains mid-watch is still noticed (and never
 repeated — ids are remembered, not states).

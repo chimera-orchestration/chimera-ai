@@ -22,6 +22,15 @@ from chimera.agent_env import ROLE_AGENT, ROLE_CAPTAIN, ROLE_MANAGER
 from chimera.archive import ArchiveSession
 from chimera.context import Scope
 
+WAIT_FOR_MAIL = (
+    'While idle, run `ch msg wait` once as a background shell command: it costs no tokens '
+    'while it waits. When it exits, handle and ack the mail, then run it again. Never wait '
+    'under a Monitor, and never on a timer.'
+)
+"""
+Every role's waiting instruction, word for word: a test holds each prime to it.
+"""
+
 CAPTAIN_PRIME = """\
 You are {persona}, the captain of the {workspace} workspace: you direct all work across
 its projects.
@@ -40,9 +49,10 @@ The loop:
 
 Mail: incoming messages are injected at each turn start until acked — `ch msg ack <id>`
 when handled. `ch msg send <address> "<subject>" "<body>"` reaches any actor
-(`@@captain`, `<project>@@manager`, `<project>@<goal>@agent`). While idle, keep
-`ch msg watch` running under a background monitor so an arriving message wakes you —
-it is read-only and claims nothing.
+(`@@captain`, `<project>@@manager`, `<project>@<goal>@agent`). While idle, run
+`ch msg wait` once as a background shell command: it costs no tokens while it waits.
+When it exits, handle and ack the mail, then run it again. Never wait under a Monitor,
+and never on a timer.
 
 Context here layers the workspace's `roles/captain/` and `principles/`; every project's
 `knowledge/` is indexed to read on demand — save workspace-wide learnings to `knowledge/`.
@@ -78,9 +88,9 @@ The loop:
 
 Mail: incoming messages are injected at each turn start until acked — `ch msg ack <id>`
 when handled. `ch msg send <address> "<subject>" "<body>"` reaches your agents
-(`{project}@<goal>@agent`) and the captain. While idle, keep `ch msg watch` running
-under a background monitor so an arriving message wakes you — it is read-only and
-claims nothing.
+(`{project}@<goal>@agent`) and the captain. While idle, run `ch msg wait` once as a
+background shell command: it costs no tokens while it waits. When it exits, handle and
+ack the mail, then run it again. Never wait under a Monitor, and never on a timer.
 
 Context layers workspace then project — `roles/manager/` and `principles/` inline whole;
 {project}'s `knowledge/` is indexed to read on demand — save what you learn there.
@@ -108,9 +118,9 @@ one-shot read-only agent there and returns its report.
 
 Mail: messages from your manager are injected at each turn start until acked —
 `ch msg ack <id>` when handled. Reply or escalate with
-`ch msg send <address> "<subject>" "<body>"`. While idle, keep `ch msg watch` running
-under a background monitor so an arriving message wakes you — it is read-only and
-claims nothing.
+`ch msg send <address> "<subject>" "<body>"`. While idle, run `ch msg wait` once as a
+background shell command: it costs no tokens while it waits. When it exits, handle and
+ack the mail, then run it again. Never wait under a Monitor, and never on a timer.
 
 Context layers workspace then project — `roles/agent/` and `principles/` inline whole;
 {project}'s `knowledge/` is indexed to read on demand — save what you learn there.

@@ -24,7 +24,9 @@ RESTRICTED_OPTIONS = frozenset({'--force', '--dangerous'})
 # noise for an agent parsing text, so it reads `ch ls` instead (same underlying board()).
 # `prompt edit` blocks on $EDITOR, the same dead end as logtail's follow; an agent that
 # wants a project template writes the file its own way after `ch prompt init`.
-RESTRICTED_COMMANDS = frozenset({'logtail', 'dashboard', 'prompt edit'})
+# `msg watch` follows an inbox until Ctrl-C, so a session can only run it under a monitor,
+# which expires (a model turn per re-arm) and outlives it; a session runs `ch msg wait`.
+RESTRICTED_COMMANDS = frozenset({'logtail', 'dashboard', 'prompt edit', 'msg watch'})
 
 # The session-layer roles: the workspace captain, a project's manager (its chat), and a
 # goal's agent. ROLE_-prefixed to avoid colliding with chimera.worktrees.AGENT — the same
@@ -39,7 +41,8 @@ _ROLES: dict[type[Address], str] = {
 """The address shapes *are* the roles — one mapping, so the two can never drift."""
 
 # The inter-agent mail commands — every actor (manager and agent alike) sends, reads,
-# watches and retires its own mail, so both role trees carry the whole set.
+# waits on and retires its own mail, so both role trees carry the whole set (bar the
+# human-only `msg watch`, above).
 _MSG_COMMANDS = frozenset(
     {
         'msg ls',
@@ -49,7 +52,7 @@ _MSG_COMMANDS = frozenset(
         'msg ack',
         'msg defer',
         'msg drain',
-        'msg watch',
+        'msg wait',
     }
 )
 

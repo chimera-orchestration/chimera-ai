@@ -14,7 +14,7 @@ from chimera.agent_env import ROLE_AGENT, ROLE_CAPTAIN, ROLE_COMMANDS, ROLE_MANA
 from chimera.archive import ArchiveSession
 from chimera.config import ProjectConfig
 from chimera.context import Project, Scope
-from chimera.prime import PRIMES, REDERIVE, prime, replacement, resolve_role
+from chimera.prime import PRIMES, REDERIVE, WAIT_FOR_MAIL, prime, replacement, resolve_role
 from tests.cli import Command, action_logs
 
 CITED = re.compile(r'`ch ([^`]+)`')
@@ -90,8 +90,16 @@ class TestCitationsPinToTheRoleTree:
         # an agent runs itself
         compare(
             _citations(prime(ROLE_AGENT)),
-            expected={('help',), ('errand',), ('msg', 'ack'), ('msg', 'send'), ('msg', 'watch')},
+            expected={('help',), ('errand',), ('msg', 'ack'), ('msg', 'send'), ('msg', 'wait')},
         )
+
+    def test_every_role_waits_for_mail_in_a_background_shell(self) -> None:
+        # a monitor expires, so each quiet half-hour cost a model turn to re-arm it, and a
+        # watcher outlived the session that armed it; one wording, so no role drifts
+        for role in PRIMES:
+            text = ' '.join(prime(role, workspace='lycia', project='proj').split())
+            assert WAIT_FOR_MAIL in text, role
+            assert 'msg watch' not in text, role
 
     def test_every_role_signposts_help(self) -> None:
         for role in PRIMES:

@@ -319,6 +319,20 @@ asymmetry is on file, not as a suggestion.
 - Every launch is accompanied by more SessionStart firings than there are conversations —
   budget for it when reasoning about "how many sessions are in this directory".
 
+### Waking an idle session
+
+- **A background shell's exit starts a turn, and the delivery hook runs on it.** Observed
+  once, 2.1.346 (2026-12-14): a backgrounded `sleep 3` finished, the session was re-invoked
+  with a task notification, and `hook deliver` logged a frame for that session at the same
+  second. So `ch msg wait`, run as a background shell, wakes a session and gets its mail
+  injected. It claims what it reports all the same, so a build where the hook doesn't run
+  on that turn can't make the next wait fire on the same mail.
+- **A Monitor is the wrong waiter.** Reported (not re-measured here): a Monitor expires
+  after 30 minutes, so a quiet session spends a turn every half-hour re-arming it. Observed
+  2026-12-14: two `ch msg watch` processes, reparented to pid 1, had run since 4–5 Dec in
+  the worktrees of long-stopped agents. Hence `msg watch` is human-only and `ch msg wait`
+  exits once its parent process changes.
+
 ### Listing skills without a model turn
 
 Observed 2.1.346 (2026-12-14), probed by hand from a scratch directory:

@@ -29,7 +29,7 @@ Two things worth knowing when reading help output:
 
 * **AI sessions see a smaller tree.** Chimera strips human-only capability
   from any session driven by an AI agent: ``--force`` and ``--dangerous``
-  are physically absent, ``logtail`` is missing, and a role-scoped session
+  are physically absent, ``logtail`` and ``msg watch`` are missing, and a role-scoped session
   (a manager, a goal's agent) loses every command outside its scope. The
   flags aren't hidden or merely forbidden — the session's parser has never
   heard of them. So if an agent reports that a flag "doesn't exist", it may

@@ -124,6 +124,36 @@ and stops being outstanding:
     No outstanding messages
     (+2 disposed messages — ch msg ls -v to show)
 
+Waiting for mail
+----------------
+
+Delivery needs a turn, and an idle session takes none, so a session waits
+for mail with ``ch msg wait``. It blocks without output until mail that
+hasn't been delivered yet reaches the address, then claims it, prints one
+line per message and exits 0:
+
+.. code-block:: console
+
+    $ ch msg send demo@add-greeting@agent "Merged" "main is at your commit now."
+    Sent 20260712T091530412907-5b2e7c19 to demo@add-greeting@agent
+    $ ch msg wait demo@add-greeting@agent
+    20260712T091530412907-5b2e7c19  @@captain → demo@add-greeting@agent  [message] Merged
+
+A session runs it once as a background shell command, which costs no model
+turns while it waits; the shell exiting is what starts the session's next
+turn. It then handles and acks the mail, and runs ``ch msg wait`` again.
+Waiting under a harness monitor, or waking on a timer, spends a turn every
+time it fires whether or not mail came — which is why ``ch msg watch``, the
+follow-the-inbox feed, is yours alone: AI sessions don't have it.
+
+Mail that was undelivered when the wait started wakes it at once, so mail
+that landed while the session was busy is never left waiting. Mail already
+delivered, and so already shown to the session, never wakes it, even if
+it's still unacked. ``--ignore-waiting`` also skips undelivered mail present
+at the start, for a session that has just read its inbox without claiming
+it. ``--timeout <seconds>`` gives up and exits 124. A wait also stops if the
+session that started it goes away, so it never outlives that session.
+
 Installing the hooks
 --------------------
 

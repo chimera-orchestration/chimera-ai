@@ -77,6 +77,9 @@ from chimera.commands.msg.ls import outstanding as _msg_outstanding
 from chimera.commands.msg.send import send as _msg_send
 from chimera.commands.msg.store import mail
 from chimera.commands.msg.thread import thread as _msg_thread
+from chimera.commands.msg.wait import INTERVAL as _MSG_WAIT_INTERVAL
+from chimera.commands.msg.wait import TIMED_OUT as _MSG_WAIT_TIMED_OUT
+from chimera.commands.msg.wait import wait as _msg_wait
 from chimera.commands.msg.watch import line as _msg_line
 from chimera.commands.msg.watch import watch as _msg_watch
 from chimera.commands.project.add import add as _project_add
@@ -1991,9 +1994,55 @@ def msg_drain(
 
 
 @msg_app.command(
+    'wait',
+    cls=LoggingCommand,
+    help='Block until undelivered mail arrives, print a line per message, exit 0 — run once '
+    f'as a background shell, which costs no model turns while waiting (exit {_MSG_WAIT_TIMED_OUT} on '
+    '--timeout).',
+)
+@logs(_msg_wait)
+def msg_wait(
+    address: Annotated[
+        str | None, typer.Argument(help='Whose inbox (default: inferred from cwd)')
+    ] = None,
+    ignore_waiting: Annotated[
+        bool,
+        typer.Option(
+            '--ignore-waiting',
+            help='Do not wake on undelivered mail already waiting at start (default: wake on it, '
+            'so mail landing mid-turn is never stranded; delivered mail never wakes)',
+        ),
+    ] = False,
+    interval: Annotated[
+        float, typer.Option('--interval', help='Seconds between inbox polls')
+    ] = _MSG_WAIT_INTERVAL,
+    timeout: Annotated[
+        float | None,
+        typer.Option(
+            '--timeout', help=f'Give up after this many seconds (exit {_MSG_WAIT_TIMED_OUT})'
+        ),
+    ] = None,
+) -> None:
+    who = address if address is not None else seat(Path.cwd())
+    claimed = _msg_wait(
+        resolve_workspace(Path.cwd()),
+        who,
+        ignore_waiting=ignore_waiting,
+        interval=interval,
+        timeout=timeout,
+    )
+    if not claimed:
+        typer.echo(f'No mail for {who} within {timeout:g}s')
+        raise typer.Exit(_MSG_WAIT_TIMED_OUT)
+    for message in claimed:
+        typer.echo(_msg_line(message))
+
+
+@msg_app.command(
     'watch',
     cls=LoggingCommand,
-    help='Follow an inbox: one line per newly arriving message (read-only, never claims).',
+    help='Follow an inbox, for a human: one line per newly arriving message (read-only, never '
+    'claims). Agents wait for mail with `ch msg wait` instead.',
 )
 @logs(_msg_watch)
 def msg_watch(
