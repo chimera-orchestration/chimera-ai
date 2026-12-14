@@ -15,9 +15,9 @@ from chimera.agents.claude import Claude
 from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.processes import process_create_time
-from chimera.reaper import Straggler, left_behind, owned, reap
+from chimera.reaper import ENDED, Straggler, left_behind, owned, reap
 from tests.cli import full_capture
-from tests.spawn import Orphans, orphans, running, task_file
+from tests.spawn import SNAPSHOT, Orphans, orphans, running, task_file
 
 ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
 OTHER = '03228fbf-c344-4338-96f2-86422867f417'
@@ -126,6 +126,42 @@ class TestOwned:
         children = psutil.Process(wrapper).children()
         mine = [c.pid for c in children if c.environ().get('CLAUDE_CODE_SESSION_ID') == ID]
         compare([s.pid for s in owned(lambda owner: owner == ID)], expected=mine)
+
+    def test_an_orphaned_wrapper_belongs_to_a_session_that_has_ended(
+        self, tmpdir: TempDir, root: Path, spawned: Orphans, replace: Replacer
+    ) -> None:
+        # once claude has cleaned up its task files nothing names the session, but a wrapper
+        # only loses its parent when the claude that ran it is gone. Orphans go to pid 1 on
+        # macOS; a Linux subreaper would take them instead, so the test decides it
+        wrapper = spawned.wrapped(root, tmpdir.path, 'sleep 60', stdout=tmpdir / 'out')
+        (sleep,) = psutil.Process(wrapper).children()
+        real = psutil.Process.ppid
+        replace.on_class(psutil.Process.ppid, lambda self: 1 if self.pid == wrapper else real(self))
+        compare(
+            sorted(owned(lambda owner: owner == ENDED), key=lambda s: s.pid),
+            expected=sorted(
+                [
+                    _straggler(wrapper, root, ' '.join(psutil.Process(wrapper).cmdline()), ENDED),
+                    _straggler(sleep.pid, root, 'sleep 60', ENDED),
+                ],
+                key=lambda s: s.pid,
+            ),
+        )
+
+    def test_a_wrapper_its_claude_still_runs_is_nobodys_to_reap(
+        self, tmpdir: TempDir, root: Path
+    ) -> None:
+        snapshot = tmpdir / SNAPSHOT
+        snapshot.parent.mkdir(parents=True)
+        snapshot.touch()
+        script = f". {snapshot} 2>/dev/null || true && eval 'sleep 60' && pwd -P"
+        with subprocess.Popen(  # our child: its parent is alive, as a live session's is
+            ['/bin/sh', '-c', script], cwd=root, stdout=subprocess.DEVNULL, start_new_session=True
+        ) as wrapper:
+            try:
+                compare(owned(lambda owner: True), expected=[])
+            finally:
+                os.killpg(wrapper.pid, signal.SIGKILL)  # its own group: the sleep goes too
 
     def test_never_its_caller(self, root: Path, spawned: Orphans, replace: Replacer) -> None:
         # pytest stands in tmpdir too: claimed by everyone, it must still be spared
@@ -264,4 +300,6 @@ class TestReap:
 
 def test_a_straggler_reads_as_its_pid_and_an_elided_command(root: Path) -> None:
     compare(str(Straggler(1, 1.0, ID, root, 'sleep 60')), expected='pid 1 (sleep 60)')
+    compare(Straggler(1, 1.0, ID, root, 'sleep 60').by, expected='session 3cbdf6b8')
+    compare(Straggler(1, 1.0, ENDED, root, 'sleep 60').by, expected='a session that has ended')
     compare(str(Straggler(1, 1.0, ID, root, 'x' * 70)), expected=f'pid 1 ({"x" * 47}…)')

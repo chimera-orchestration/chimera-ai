@@ -34,6 +34,7 @@ one looked new:
 | 2026-09-01 | the host's **bash version** — typer probes it before emitting a completion script and branches on it (this box ships 3.2, a runner 5.x). Found by `_no_host_lookups` on the run that introduced it, not by CI | the test neutralises typer's probe |
 | 2026-12-01 | the host's **`checkout.workers`** — `Git.worktree_add` only chooses a worker count when the user has none, so its test failed under a bare `pytest` on a box that sets one (or injects it via `GIT_CONFIG_COUNT`, which `happy.sh` never pinned). Found in review, not CI | `_no_host_git_config` |
 | 2026-12-04 | whether **agentsview is installed** — `ch agent resume` probes it when every transcript is gone, and this box has it while CI never will | decided absent in `_no_host_lookups` in the commit that introduced the probe, before it could decide anything |
+| 2026-12-14 | the host's **process table** — the reaper scans every process and reaps what a dead session's markers claim, and the suite runs inside claude beside agents carrying exactly those markers. Decided in the commit that introduced the scan | `_no_host_processes` |
 
 The table is the point, and it is append-only: a new instance goes in a **new row here**,
 never in a fresh paragraph elsewhere. Four write-ups in four corners is what let the class
@@ -61,6 +62,11 @@ conftest cannot be walked past; a local stub protects only its own file.
   stubs are only ever found, never run — `_no_real_harness` refuses the spawn, and they exit
   non-zero if anything ever gets past it.
 - `_no_real_harness`, `_no_live_archive`, `_clear_workspace_env` — see *Mocking* below.
+- `_no_host_processes` — `psutil.process_iter` yields only processes whose cwd is under the
+  test's own `tmpdir`, so a scan (and so a reap) can only meet what the test spawned. Spawn
+  them with `tests.spawn.Orphans`: each is orphaned in a session of its own, as a stopped
+  session's background command is, and its stdout is never pytest's — under claude's
+  background Bash that is a task file, which would mark the child as the running session's.
 - `_no_host_git_config` — points `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` at `/dev/null` and
   drops `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` (what `git -c` hands everything it
   spawns — a suite run under `git bisect run` or an alias), so a bare `pytest` is as blind to the machine's git config as

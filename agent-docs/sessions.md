@@ -275,8 +275,15 @@ haiku sessions in a scratch directory:
   listed as busy.
 - **SIGTERM to a one-shot `claude -p` took its background command down with it.** Its
   own shutdown cleans up; the `--bg` stop path evidently skips that.
+- **A running `claude -p` is in the registry** (`claude agents --json`, `kind:
+  interactive`), so an errand's or a model chore's commands count as a live session's.
 - **A process whose cwd is deleted still reports the old path** (psutil on macOS), so a
   straggler from a removed worktree is still recognisable by where it was.
+- **The task file doesn't last.** claude deletes a session's `tasks/` dir in time, and
+  psutil on macOS can't name an unlinked file (`open_files()` drops it; `lsof` still shows
+  the old path). On this machine, the same day: four wrappers reparented to pid 1 since
+  26 Nov–9 Dec, each a Monitor-style mail-polling loop (`while [ -z "$(ls <inbox>)" ];
+  do sleep 20; done`), two in goal worktrees, none carrying a marker psutil could read.
 
 The two orphaned `ch msg watch` processes behind this (14 Dec, cwds in the
 `unicode-error` and `resume-lost-fallback` worktrees, ten days old) fit the stop path:
@@ -287,7 +294,10 @@ evidence that survives reparenting. `Claude.owner` reads it per process: the env
 id first, then a task file's session directory. `Claude.wrapper` recognises the wrapper
 by its shell-snapshot argv, which lets chimera take a whole command session that
 contains one marked process (a `sleep` under a marked wrapper, a marked `ch` under a
-Monitor's wrapper) — never a session that might be a terminal's. What chimera does with
+Monitor's wrapper) — never a session that might be a terminal's — and claim an unmarked
+wrapper whose parent is pid 1 as a session that has ended. That last rule assumes orphans
+go to pid 1, as macOS's launchd takes them; under a Linux subreaper they would go
+unclaimed, which leaves them running rather than reaping the wrong thing. What chimera does with
 that is in `agent-docs/workspace-layout.md`, *Worktrees*, under `ch agent stop`.
 
 ### What a hook can and cannot stop
@@ -413,6 +423,8 @@ lives *inside* `Claude` and appears nowhere in the interface:
 | `stop(session)` | end it | `claude stop <id>` for background, SIGTERM otherwise |
 | `review_command(target)` | what does a session type to review this PR? | `/code-review high <target>` |
 | `skills(cwd)` | which skills would a session here be offered, without a model turn? | the `initialize` probe above |
+| `owner(process)` | which of your sessions started this process, if any? | `$CLAUDE_CODE_SESSION_ID` in its env, else a task file's session dir |
+| `wrapper(process)` | is this the shell you run one command in, alone in its session? | `<sh> -c` sourcing `~/.claude/shell-snapshots/` |
 
 Note what is *not* asked: whether a launch is allowed. An adapter reports what its registry
 claims is live; which of those count as occupants is chimera's policy, applied by the launchers

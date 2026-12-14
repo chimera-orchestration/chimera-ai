@@ -80,13 +80,15 @@ class Orphans:
         pid = self.spawn(['/bin/sh', '-c', wrapper], cwd, stdout=stdout)
         shell = psutil.Process(pid)
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            # a forked subshell wears the wrapper's argv until it execs its program
-            started = [c for c in shell.children() if c.cmdline() != shell.cmdline()]
-            if len(started) >= children:
-                return pid
+        while len(self._started(shell)) < children and time.monotonic() < deadline:
             time.sleep(0.01)
-        raise AssertionError(f'{command!r} never started {children} programs')
+        assert len(self._started(shell)) >= children, f'{command!r} never started {children}'
+        return pid
+
+    @staticmethod
+    def _started(shell: psutil.Process) -> list[psutil.Process]:
+        # a forked subshell wears the wrapper's argv until it execs its program
+        return [c for c in shell.children() if c.cmdline() != shell.cmdline()]
 
     def kill_all(self) -> None:
         for pid in self.pids:

@@ -27,6 +27,13 @@ from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.processes import process_create_time, same_process
 
+ENDED = '<ended>'
+"""
+The owner of a command orphaned with nothing left to name its session: a harness wrapper
+reparented to pid 1, so the harness process that ran it is gone. Never a native id, so no
+stop by id ever matches it; only a sweep for what dead sessions left running does.
+"""
+
 _SHOWN = 48
 """
 How much of a straggler's command line its one-line form shows.
@@ -36,7 +43,8 @@ How much of a straggler's command line its one-line form shows.
 @dataclass(frozen=True)
 class Straggler:
     """
-    A process a harness session started, still running: ``owner`` is that session's native id.
+    A process a harness session started, still running: ``owner`` is that session's native
+    id, or :data:`ENDED` when nothing names it any more.
 
     ``(pid, create_time)`` is the process's identity, re-checked before it is signalled — a
     pid alone is a slot the kernel reuses.
@@ -52,6 +60,13 @@ class Straggler:
         command = self.command if len(self.command) <= _SHOWN else self.command[: _SHOWN - 1] + '…'
         return f'pid {self.pid} ({command})'
 
+    @property
+    def by(self) -> str:
+        """
+        Whose it was, for a report: ``session <short id>``, or that the session has ended.
+        """
+        return 'a session that has ended' if self.owner == ENDED else f'session {self.owner[:8]}'
+
 
 @dataclass(frozen=True)
 class _Seen:
@@ -59,6 +74,7 @@ class _Seen:
     straggler: Straggler
     sid: int
     wrapper: bool
+    orphaned: bool  # reparented to pid 1: whatever started it is gone
 
 
 def _seen(process: psutil.Process) -> _Seen | None:
@@ -70,17 +86,24 @@ def _seen(process: psutil.Process) -> _Seen | None:
         command = ' '.join(process.cmdline())
         cwd = Path(process.cwd())
         sid = os.getsid(process.pid)
+        orphaned = process.ppid() == 1
     except (psutil.Error, OSError):
         return None
     owner = next((o for harness in AGENTS.values() if (o := harness.owner(process))), '')
     wrapper = any(harness.wrapper(process) for harness in AGENTS.values())
-    return _Seen(process, Straggler(process.pid, create_time, owner, cwd, command), sid, wrapper)
+    straggler = Straggler(process.pid, create_time, owner, cwd, command)
+    return _Seen(process, straggler, sid, wrapper, orphaned)
 
 
 def _sessions(seen: Iterable[_Seen]) -> dict[int, str]:
     """
     The owner of each process session a harness wrapper leads, taken from what its members
-    claim — when they claim exactly one session between them.
+    claim — when they claim exactly one session between them — or :data:`ENDED` when they
+    claim none and the wrapper has been orphaned.
+
+    The second is the long-lived case: claude deletes a session's task files in time, and
+    macOS can't name an unlinked file, so a Monitor loop orphaned weeks ago carries nothing.
+    Its wrapper's lost parent still says the claude that ran it is gone.
     """
     members: dict[int, list[_Seen]] = {}
     for entry in seen:
@@ -89,8 +112,12 @@ def _sessions(seen: Iterable[_Seen]) -> dict[int, str]:
     for sid, group in members.items():
         leader = next((e for e in group if e.straggler.pid == sid), None)
         claims = {e.straggler.owner for e in group if e.straggler.owner}
-        if leader is not None and leader.wrapper and len(claims) == 1:
+        if leader is None or not leader.wrapper:
+            continue
+        if len(claims) == 1:
             owners[sid] = claims.pop()
+        elif not claims and leader.orphaned:
+            owners[sid] = ENDED
     return owners
 
 
@@ -155,13 +182,15 @@ def left_behind(*roots: Path) -> list[Straggler]:
     its registry is empty, and reading that as every session dead would reap the work of
     sessions that are running. So nothing is found until every harness can be asked.
     """
+    if not (claimed := owned(lambda owner: True, within=roots)):
+        return []  # the common case, and it costs no registry query
     if unavailable := [name for name, harness in AGENTS.items() if not harness.available()]:
         logger.bind(harnesses=unavailable).warning(
             'agent: harness unavailable, leaving stragglers alone'
         )
         return []
     live = {session.id for harness in AGENTS.values() for session in harness.live()}
-    return owned(lambda owner: owner not in live, within=roots)
+    return [straggler for straggler in claimed if straggler.owner not in live]
 
 
 def _gone(straggler: Straggler) -> bool:
