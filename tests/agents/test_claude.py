@@ -855,6 +855,14 @@ class TestStop:
         compare(calls, expected=[session])
 
 
+class TestReviewSkill:
+    def test_is_the_built_in_pr_reviewer(self) -> None:
+        compare(Claude.review_skill, expected='code-review')
+
+    def test_command_runs_it_at_high_effort_on_the_target(self) -> None:
+        compare(Claude().review_command('43101'), expected='/code-review high 43101')
+
+
 def test_print_args_defaults() -> None:
     compare(
         _print_args((), None, None, Tools.READONLY),

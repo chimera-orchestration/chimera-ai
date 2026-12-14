@@ -142,6 +142,12 @@ class Agent(ABC):
     (commit subjects, PR descriptions, goal slugs) where the launching model would be waste.
     """
 
+    review_skill: ClassVar[str]
+    """
+    The harness's own pull-request review skill, which ``ch review``'s default step runs
+    (:meth:`review_command`), so a harness renaming it is a one-line change here.
+    """
+
     restricted: ClassVar[frozenset[str]] = frozenset()
     """The harness's own permission-bypass spellings, refused in the ``--`` passthrough
     when chimera itself is driven by an AI agent (see ``commands.agent.refuse_restricted``)."""
@@ -229,6 +235,13 @@ class Agent(ABC):
         Any failure to produce a result raises :class:`RunError`. ``strict`` is for callers
         that ship the text as-is (a commit subject, a PR title): an answer the harness
         can't vouch for is then a failure too, never a best-effort reply.
+        """
+        ...
+
+    @abstractmethod
+    def review_command(self, target: str) -> str:
+        """
+        What a session types to run ``review_skill`` on ``target``, a PR number or URL.
         """
         ...
 

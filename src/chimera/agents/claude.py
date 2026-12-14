@@ -206,6 +206,8 @@ class Claude(Agent):
 
     small_model = 'haiku'
 
+    review_skill = 'code-review'
+
     restricted = _BYPASS_FLAGS
 
     def __init__(self, projects: Path | None = None) -> None:
@@ -349,6 +351,12 @@ class Claude(Agent):
             duration_ms=envelope.get('duration_ms'),
         ).info('agent: run')
         return text
+
+    def review_command(self, target: str) -> str:
+        """
+        ``/code-review high <target>``: the skill takes its effort level first, then the PR.
+        """
+        return f'/{self.review_skill} high {target}'
 
     def session_id_from_env(self) -> str | None:
         """``$CLAUDE_CODE_SESSION_ID`` — claude stamps it into every process it spawns.

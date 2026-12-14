@@ -16,10 +16,10 @@ from urllib.parse import urlsplit
 from giterator import GitError
 from loguru import logger
 
-from chimera.agents import RunError, Tools
+from chimera.agents import Agent, RunError, Tools
 from chimera.agents.registry import AgentSpec
 from chimera.commands.agent import agent
-from chimera.commands.prompt import REVIEW_STEP, resolve
+from chimera.commands.prompt import resolve, review_step as default_step
 from chimera.commands.worktree.add import add
 from chimera.config import UserError
 from chimera.dry import Dry
@@ -41,8 +41,9 @@ from chimera.worktrees import (
 # prompts/review.md can shape *what* to review but never license *publishing* it.
 GUARDRAIL = (
     'PRE-HUMAN REVIEW: produce findings for the human reviewer only. Do NOT post anything to '
-    'the pull request — no comments, no reviews, no `gh` write commands, no '
-    "`/code-review --comment`. Publishing is the human's decision.\n\n"
+    'the pull request — no comments, no reviews, no `gh` write commands, and none of a '
+    "review skill's own options for posting (such as `--comment`). Publishing is the "
+    "human's decision.\n\n"
 )
 
 # The JSON gh resolves for us; headRefOid is the authoritative head commit (see _fetch_head).
@@ -79,12 +80,14 @@ _SLUG_TIMEOUT = 60.0  # naming is a courtesy: a stalled model must not stall the
 @dataclass(frozen=True)
 class ReviewResult:
     """
-    The goal a review stood up (or found), the PR number it reviews, and its agent worktree.
+    The goal a review stood up (or found), the PR number it reviews, its agent worktree,
+    and the prompt its agent was (or, under ``--dry``, would be) launched on.
     """
 
     goal: str
     number: int
     worktree: Path
+    prompt: str | None = None  # None when no agent launches
 
 
 def review(
@@ -113,7 +116,8 @@ def review(
     ``prompts/review.md`` if present, else the packaged default, both behind a no-publish
     guardrail. ``into`` optionally lands the human branch in place (see ``checkout_here``).
 
-    ``review_step`` fills the template's ``$REVIEW`` hole (default: :data:`REVIEW_STEP`) —
+    ``review_step`` fills the template's ``$REVIEW`` hole (default: ``spec``'s harness's own
+    review skill, see :func:`chimera.commands.prompt.review_step`) —
     the per-run knob for *how* the diff gets reviewed, leaving the surrounding template
     alone. A template with no such hole refuses it rather than dropping it silently.
 
@@ -171,9 +175,10 @@ def review(
     dry(_forget, cache)  # the goal carries the name from here on
     if into is not None:
         dry(checkout_here, git, branch(goal, HUMAN), into, 'review')
+    prompt = None
     if launch:
         name = str(Actor(project, goal, AGENT))
-        prompt = _prompt(prompts_dir, meta, goal, project, review_step)
+        prompt = _prompt(prompts_dir, meta, goal, project, review_step, agent=spec.agent)
         agent(
             agent_worktree,
             name,
@@ -184,7 +189,7 @@ def review(
             context(name, goal) if context is not None else None,
             dry,
         )
-    return ReviewResult(goal, number, agent_worktree)
+    return ReviewResult(goal, number, agent_worktree, prompt)
 
 
 def _goal(
@@ -686,6 +691,8 @@ def _prompt(
     goal: str,
     project: str,
     review_step: str | None = None,
+    *,
+    agent: Agent,
 ) -> str:
     """The review prompt: the no-publish guardrail plus a rendered template.
 
@@ -697,6 +704,7 @@ def _prompt(
     An explicit ``review_step`` against a template with no ``$REVIEW`` hole is refused rather
     than dropped: a flag that silently does nothing is the dead end the ``--dry`` preview and
     this refusal both exist to prevent. A template predating the hole is untouched otherwise.
+    Unpassed, the step runs ``agent``'s own review skill on the PR.
     """
     template = resolve(prompts_dir, 'review')
     text = template.text
@@ -712,5 +720,5 @@ def _prompt(
         BASE=meta['baseRefName'],
         GOAL=goal,
         PROJECT=project,
-        REVIEW=review_step if review_step is not None else REVIEW_STEP,
+        REVIEW=review_step if review_step is not None else default_step(agent, meta['number']),
     )

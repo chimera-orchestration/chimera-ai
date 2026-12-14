@@ -146,9 +146,12 @@ alone:
 
     $ ch review 7 --review 'Run `/security-review`, then read the migration by hand.'
 
-Unpassed, that step reads ``Run /review to gather the PR's diff and produce
-findings.`` Everything else in the prompt comes from the template — which you
-can take over.
+Unpassed, that step runs your harness's own review skill on the PR — for
+Claude Code, ``/code-review high 7`` — and tells the agent that if the skill
+isn't there, the first line of its report must say so before it reviews the
+diff by hand, so a missing skill can't pass unnoticed. ``ch review --dry``
+prints the whole prompt, step included. Everything else in the prompt comes
+from the template — which you can take over.
 
 Tuning the templates: ``ch prompt``
 -----------------------------------
@@ -176,7 +179,7 @@ read rather than something buried in the code:
     substitutions:
       $PR = <the pull request number>
     ...
-      $REVIEW = Run `/review` to gather the PR's diff and produce findings.  (--review)
+      $REVIEW = Run `/code-review high $PR` to gather the PR's diff and produce findings. If `code-review` is not available in this session, do not quietly substitute another review: make the first line of your report "`code-review` is not available here — reviewed by hand", then review `gh pr diff $PR` yourself for correctness, tests and the project's own rules.  (--review)
 
 To make one yours, copy it into the project and edit it. ``ch prompt init``
 never overwrites an existing copy; ``ch prompt edit`` does the same thing and

@@ -5,9 +5,18 @@ from string import Template
 from giterator.testing import Repo
 from testfixtures import ShouldRaise, TempDir, compare
 
-from chimera.commands.prompt import HOLES, PACKAGED, Prompt, names, resolve
+from chimera.agents.claude import Claude
+from chimera.commands.prompt import HOLES, PACKAGED, Prompt, names, resolve, review_step
 from chimera.config import UserError
-from tests.cli import Command, action_logs
+from tests.cli import Command, OtherHarness, action_logs
+
+_STEP = (
+    "Run `/code-review high 43101` to gather the PR's diff and produce findings. "
+    'If `code-review` is not available in this session, do not quietly substitute another '
+    'review: make the first line of your report "`code-review` is not available here — '
+    'reviewed by hand", then review `gh pr diff 43101` yourself for correctness, tests '
+    "and the project's own rules."
+)
 
 
 def project_dir(tmpdir: TempDir, repo: Repo) -> Path:
@@ -61,17 +70,28 @@ class TestResolve:
             resolve(tmpdir / 'prompts', 'plan')
 
 
+class TestReviewStep:
+    def test_runs_the_harness_review_skill_on_the_pr(self) -> None:
+        compare(review_step(Claude(), 43101), expected=_STEP)
+
+    def test_another_harness_names_its_own_skill(self) -> None:
+        step = review_step(OtherHarness(), 7)
+        assert step.startswith("Run `/audit high 7` to gather the PR's diff")
+        assert 'If `audit` is not available in this session' in step
+
+    def test_unfilled_it_points_at_the_pr_hole(self) -> None:
+        compare(review_step(Claude()), expected=_STEP.replace('43101', '$PR'))
+
+
 class TestHole:
-    def test_a_default_renders_as_itself(self) -> None:
+    def test_a_default_renders_as_the_harness_would_fill_it(self) -> None:
         (review,) = (hole for hole in HOLES['review'] if hole.name == 'REVIEW')
-        compare(
-            review.value, expected="Run `/review` to gather the PR's diff and produce findings."
-        )
+        compare(review.value(Claude()), expected=review_step(Claude()))
         compare(review.flag, expected='--review')
 
     def test_a_launch_filled_hole_renders_as_a_placeholder(self) -> None:
         (pr,) = (hole for hole in HOLES['review'] if hole.name == 'PR')
-        compare(pr.value, expected='<the pull request number>')
+        compare(pr.value(Claude()), expected='<the pull request number>')
 
 
 def test_prompt_show_cli(tmpdir: TempDir, git_repo: Repo, command: Command) -> None:
@@ -91,7 +111,7 @@ def test_prompt_show_cli(tmpdir: TempDir, git_repo: Repo, command: Command) -> N
         f'  $BASE = <the branch the PR targets>\n'
         f'  $GOAL = <the goal the review runs as>\n'
         f'  $PROJECT = <the project name>\n'
-        f"  $REVIEW = Run `/review` to gather the PR's diff and produce findings.  (--review)",
+        f'  $REVIEW = {review_step(Claude())}  (--review)',
         logging=action_logs(
             'prompt show', 'chimera.commands.prompt.resolve', {'name': 'review', 'project': None}
         ),
@@ -102,7 +122,7 @@ def test_prompt_show_cli_points_at_init_for_a_packaged_template(
     tmpdir: TempDir, git_repo: Repo, command: Command
 ) -> None:
     project_dir(tmpdir, git_repo)
-    holes = '\n'.join(f'  ${hole.name} = {hole.value}' for hole in HOLES['pr'])
+    holes = '\n'.join(f'  ${hole.name} = {hole.value(Claude())}' for hole in HOLES['pr'])
     command.run('prompt', 'show', 'pr').check(
         output=f'source: {PACKAGED / "pr.md"} (packaged)\n'
         f'  ch prompt init pr copies it into the project to edit\n'

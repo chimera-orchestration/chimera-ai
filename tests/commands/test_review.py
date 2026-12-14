@@ -21,7 +21,7 @@ from chimera.commands import review as review_mod
 from chimera.agents.registry import AgentSpec
 from chimera.dry import Dry
 from chimera.commands.agent import agent
-from chimera.commands.prompt import PACKAGED, REVIEW_STEP
+from chimera.commands.prompt import PACKAGED, review_step
 from chimera.commands.review import (
     ACCEPTED,
     GUARDRAIL,
@@ -136,8 +136,11 @@ def _stub_meta(replace: Replacer, meta: dict[str, object]) -> None:
     replace.in_module(_pr_metadata, lambda repo, pr: meta, module=review_mod)
 
 
-def _stub_agent(replace: Replacer) -> list[object]:
-    calls: list[object] = []
+_Launch = tuple[Path, str, str | None, Sequence[str], bool, AgentSpec, Path | None, Dry]
+
+
+def _stub_agent(replace: Replacer) -> list[_Launch]:
+    calls: list[_Launch] = []
 
     def record(
         worktree: Path,
@@ -153,6 +156,13 @@ def _stub_agent(replace: Replacer) -> list[object]:
 
     replace.in_module(agent, record, module=review_mod)
     return calls
+
+
+def _last_prompt(calls: list[_Launch]) -> str | None:
+    """
+    The prompt the most recent recorded launch was given.
+    """
+    return calls[-1][2]
 
 
 def _cloned(tmpdir: TempDir) -> tuple[Path, str]:
@@ -171,7 +181,7 @@ def test_review_builds_the_goal_tracking_the_pr_and_launches(
     calls = _stub_agent(replace)
     compare(
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
-        expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
+        expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent', _last_prompt(calls)),
     )
     git = Git(repo)
     # both actor branches sit on the verified PR head…
@@ -193,7 +203,7 @@ def test_review_builds_the_goal_tracking_the_pr_and_launches(
         BASE='main',
         GOAL='pr-1',
         PROJECT='proj',
-        REVIEW=REVIEW_STEP,
+        REVIEW=review_step(Claude(), 1),
     )
     compare(
         calls,
@@ -237,7 +247,7 @@ def test_review_keys_the_context_by_the_resolved_session_name(
         BASE='main',
         GOAL='pr-1',
         PROJECT='proj',
-        REVIEW=REVIEW_STEP,
+        REVIEW=review_step(Claude(), 1),
     )
     compare(
         calls,
@@ -285,13 +295,13 @@ def test_review_is_idempotent(tmpdir: TempDir, replace: Replacer) -> None:
     repo, head = _cloned(tmpdir)
     worktrees = tmpdir / 'wt'
     _stub_meta(replace, _meta(head))
-    _stub_agent(replace)
+    calls = _stub_agent(replace)
     review(repo, worktrees, 'proj', tmpdir / 'prompts', '1')
     git = Git(repo)
     branches, fetch = git.branches(), git('config', '--get-all', 'remote.origin.fetch')
     compare(
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
-        expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
+        expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent', _last_prompt(calls)),
     )
     compare(git.branches(), expected=branches)  # no new branches on a re-run
     compare(git('config', '--get-all', 'remote.origin.fetch'), expected=fetch)  # refspec added once
@@ -304,7 +314,7 @@ class TestGoalName:
         repo, head = _cloned(tmpdir)
         worktrees = tmpdir / 'wt'
         _stub_meta(replace, _meta(head, body='Retries were masking a race.'))
-        _stub_agent(replace)
+        calls = _stub_agent(replace)
         runs = capture_runs(replace, 'fix-flaky-tests\n')
         named: list[tuple[str, str]] = []
 
@@ -314,7 +324,10 @@ class TestGoalName:
         compare(
             review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', context=factory),
             expected=ReviewResult(
-                'pr-1-fix-flaky-tests', 1, worktrees / 'pr-1-fix-flaky-tests@agent'
+                'pr-1-fix-flaky-tests',
+                1,
+                worktrees / 'pr-1-fix-flaky-tests@agent',
+                _last_prompt(calls),
             ),
         )
         compare(
@@ -584,12 +597,12 @@ class TestGoalName:
         repo, head = _cloned(tmpdir)
         worktrees = tmpdir / 'wt'
         _stub_meta(replace, _meta(head))
-        _stub_agent(replace)
+        calls = _stub_agent(replace)
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1')  # no model: bare pr-1
         runs = capture_runs(replace, 'fix-the-thing')
         compare(
             review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
-            expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
+            expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent', _last_prompt(calls)),
         )
         compare(runs, expected=[])
 
@@ -597,14 +610,16 @@ class TestGoalName:
         repo, head = _cloned(tmpdir)
         worktrees = tmpdir / 'wt'
         _stub_meta(replace, _meta(head))
-        _stub_agent(replace)
+        calls = _stub_agent(replace)
         capture_runs(replace, 'fix-the-thing')
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1')
         _stub_meta(replace, _meta(head, title='Rework the whole approach'))
         runs = capture_runs(replace, 'rework-the-approach')
         compare(
             review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
-            expected=ReviewResult('pr-1-fix-the-thing', 1, worktrees / 'pr-1-fix-the-thing@agent'),
+            expected=ReviewResult(
+                'pr-1-fix-the-thing', 1, worktrees / 'pr-1-fix-the-thing@agent', _last_prompt(calls)
+            ),
         )
         compare(runs, expected=[])
         compare(worktree_dirs(worktrees), expected=[worktrees / 'pr-1-fix-the-thing@agent'])
@@ -628,7 +643,7 @@ class TestGoalName:
         repo, head = _cloned(tmpdir)
         worktrees = tmpdir / 'wt'
         _stub_meta(replace, _meta(head))
-        _stub_agent(replace)
+        calls = _stub_agent(replace)
         capture_runs(replace, 'fix-the-thing')
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', dry=Dry(True))
         _stub_meta(replace, _meta(head, title='Rework the whole approach'))
@@ -636,7 +651,10 @@ class TestGoalName:
         compare(
             review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
             expected=ReviewResult(
-                'pr-1-rework-the-approach', 1, worktrees / 'pr-1-rework-the-approach@agent'
+                'pr-1-rework-the-approach',
+                1,
+                worktrees / 'pr-1-rework-the-approach@agent',
+                _last_prompt(calls),
             ),
         )
 
@@ -679,14 +697,16 @@ class TestGoalName:
         repo, head = _cloned(tmpdir)
         worktrees = tmpdir / 'wt'
         _stub_meta(replace, _meta(head))
-        _stub_agent(replace)
+        calls = _stub_agent(replace)
         capture_runs(replace, 'fix-the-thing')
         review(repo, worktrees, 'proj', tmpdir / 'prompts', '1', dry=Dry(True))  # caches it
         add(repo, worktrees, goal='pr-1-fix-the-thing', actors=ACTORS, frm=head, fetch=False)
         runs = capture_runs(replace, 'a-different-name')  # died before marking anything
         compare(
             review(repo, worktrees, 'proj', tmpdir / 'prompts', '1'),
-            expected=ReviewResult('pr-1-fix-the-thing', 1, worktrees / 'pr-1-fix-the-thing@agent'),
+            expected=ReviewResult(
+                'pr-1-fix-the-thing', 1, worktrees / 'pr-1-fix-the-thing@agent', _last_prompt(calls)
+            ),
         )
         compare(runs, expected=[])
         git = Git(repo)
@@ -844,7 +864,7 @@ def test_review_refuses_without_an_origin(tmpdir: TempDir, replace: Replacer) ->
 def test_prompt_prefers_a_project_override(tmpdir: TempDir) -> None:
     (tmpdir.makedir('prompts') / 'review.md').write_text('Custom review of #$PR in $PROJECT.\n')
     compare(
-        _prompt(tmpdir / 'prompts', _meta('deadbeef'), 'pr-1', 'proj'),
+        _prompt(tmpdir / 'prompts', _meta('deadbeef'), 'pr-1', 'proj', agent=Claude()),
         expected=GUARDRAIL + 'Custom review of #1 in proj.\n',
     )
 
@@ -852,7 +872,7 @@ def test_prompt_prefers_a_project_override(tmpdir: TempDir) -> None:
 def test_prompt_uses_the_packaged_default_without_an_override(tmpdir: TempDir) -> None:
     meta = _meta('deadbeef')
     compare(
-        _prompt(tmpdir / 'absent', meta, 'pr-1', 'proj'),
+        _prompt(tmpdir / 'absent', meta, 'pr-1', 'proj', agent=Claude()),
         expected=GUARDRAIL
         + Template(_packaged()).safe_substitute(
             PR=1,
@@ -861,7 +881,7 @@ def test_prompt_uses_the_packaged_default_without_an_override(tmpdir: TempDir) -
             BASE='main',
             GOAL='pr-1',
             PROJECT='proj',
-            REVIEW=REVIEW_STEP,
+            REVIEW=review_step(Claude(), 1),
         ),
     )
 
@@ -870,7 +890,9 @@ class TestReviewStep:
     def test_it_fills_the_hole_the_default_step_would(self, tmpdir: TempDir) -> None:
         meta = _meta('deadbeef')
         compare(
-            _prompt(tmpdir / 'absent', meta, 'pr-1', 'proj', 'Run `/security-review`.'),
+            _prompt(
+                tmpdir / 'absent', meta, 'pr-1', 'proj', 'Run `/security-review`.', agent=Claude()
+            ),
             expected=GUARDRAIL
             + Template(_packaged()).safe_substitute(
                 PR=1,
@@ -886,7 +908,14 @@ class TestReviewStep:
     def test_a_project_template_can_take_it_too(self, tmpdir: TempDir) -> None:
         (tmpdir.makedir('prompts') / 'review.md').write_text('#$PR: $REVIEW\n')
         compare(
-            _prompt(tmpdir / 'prompts', _meta('deadbeef'), 'pr-1', 'proj', 'Read it twice.'),
+            _prompt(
+                tmpdir / 'prompts',
+                _meta('deadbeef'),
+                'pr-1',
+                'proj',
+                'Read it twice.',
+                agent=Claude(),
+            ),
             expected=GUARDRAIL + '#1: Read it twice.\n',
         )
 
@@ -899,14 +928,35 @@ class TestReviewStep:
                 f'ch prompt show review prints it, ch prompt init review copies the default'
             )
         ):
-            _prompt(tmpdir / 'prompts', _meta('deadbeef'), 'pr-1', 'proj', 'Read it twice.')
+            _prompt(
+                tmpdir / 'prompts',
+                _meta('deadbeef'),
+                'pr-1',
+                'proj',
+                'Read it twice.',
+                agent=Claude(),
+            )
 
     def test_such_a_template_still_renders_without_the_flag(self, tmpdir: TempDir) -> None:
         (tmpdir.makedir('prompts') / 'review.md').write_text('Review #$PR, however you like.\n')
         compare(
-            _prompt(tmpdir / 'prompts', _meta('deadbeef'), 'pr-1', 'proj'),
+            _prompt(tmpdir / 'prompts', _meta('deadbeef'), 'pr-1', 'proj', agent=Claude()),
             expected=GUARDRAIL + 'Review #1, however you like.\n',
         )
+
+    def test_the_default_is_the_spec_harness_own_skill(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        repo, head = _cloned(tmpdir)
+        _stub_meta(replace, _meta(head))
+        calls = _stub_agent(replace)
+        register_other_harness(replace)
+        capture_runs(replace, 'fix-the-thing')
+        review(repo, tmpdir / 'wt', 'proj', tmpdir / 'prompts', '1', spec=AgentSpec('other'))
+        [(_, _, prompt, *_)] = calls
+        assert prompt is not None
+        assert "1. Run `/audit high 1` to gather the PR's diff" in prompt
+        assert '"`audit` is not available here — reviewed by hand"' in prompt
 
     def test_review_launches_the_agent_on_it(self, tmpdir: TempDir, replace: Replacer) -> None:
         repo, head = _cloned(tmpdir)
@@ -921,7 +971,7 @@ class TestReviewStep:
                 (
                     worktrees / 'pr-1@agent',
                     'proj@pr-1@agent',
-                    _prompt(tmpdir / 'prompts', meta, 'pr-1', 'proj', 'Skim it.'),
+                    _prompt(tmpdir / 'prompts', meta, 'pr-1', 'proj', 'Skim it.', agent=Claude()),
                     (),
                     False,
                     AgentSpec(),
@@ -1389,12 +1439,12 @@ def _project_dir(tmpdir: TempDir, repo: Repo) -> Path:
 def test_review_dry_wires_nothing(tmpdir: TempDir, replace: Replacer) -> None:
     clone, head = _cloned(tmpdir)
     _stub_meta(replace, _meta(head))
-    _stub_agent(replace)
+    calls = _stub_agent(replace)
     worktrees = tmpdir / 'wt'
     with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
         compare(
             review(clone, worktrees, 'proj', tmpdir / 'prompts', '1', dry=Dry(True)),
-            expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent'),
+            expected=ReviewResult('pr-1', 1, worktrees / 'pr-1@agent', _last_prompt(calls)),
         )
     git = Git(clone)
     assert not worktrees.exists()  # no worktree dir
@@ -1523,7 +1573,7 @@ def _dry_review_cli(tmpdir: TempDir, git_repo: Repo, replace: Replacer, command:
         dry: Dry = Dry(),
     ) -> ReviewResult:
         calls.append(dry)
-        return ReviewResult('pr-1', 1, worktrees / 'pr-1@agent')
+        return ReviewResult('pr-1', 1, worktrees / 'pr-1@agent', 'GUARDRAIL\n\n1. Run it.\n')
 
     replace(target=review, container=main, name='_review', replacement=record)
     return project, calls
@@ -1594,6 +1644,11 @@ def test_review_cli_dry_with_packaged_template(
                 'harness: claude',
                 'address: project@pr-1@agent',
                 f'prompt: review template ({PACKAGED / "review.md"} (packaged)) + guardrail',
+                '---',
+                'GUARDRAIL',
+                '',
+                '1. Run it.',
+                '---',
                 'context: (none)',
             ]
         ),
@@ -1630,6 +1685,11 @@ def test_review_cli_dry_names_the_project_template(
                 'harness: claude',
                 'address: project@pr-1@agent',
                 f'prompt: review template ({Path.cwd() / "prompts" / "review.md"}) + guardrail',
+                '---',
+                'GUARDRAIL',
+                '',
+                '1. Run it.',
+                '---',
                 'context: (none)',
             ]
         ),

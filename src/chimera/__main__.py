@@ -962,7 +962,7 @@ def review(
             filled = f' + --review {review_step!r}' if review_step is not None else ''
             _dry_preview(
                 spec,
-                f'review template ({template}) + guardrail{filled}',
+                f'review template ({template}) + guardrail{filled}\n---\n{(result.prompt or '').rstrip()}\n---',
                 _passthrough(ctx),
                 context,
                 str(Actor(p.name, result.goal, AGENT)),
@@ -1295,14 +1295,18 @@ def prompt_ls(ctx: typer.Context, project: ProjectOpt = None) -> None:
 )
 @logs(_prompt_resolve)
 def prompt_show(ctx: typer.Context, name: TemplateArg, project: ProjectOpt = None) -> None:
-    prompt = _prompt_resolve(_project(ctx, project).prompts, name)
+    p = _project(ctx, project)
+    prompt = _prompt_resolve(p.prompts, name)
+    agent = _spec(p, None, None).agent
     typer.echo(f'source: {_source(prompt)}')
     if not prompt.overridden:
         typer.echo(f'  ch prompt init {name} copies it into the project to edit')
     typer.echo(f'\n{prompt.text.rstrip()}\n')
     typer.echo('substitutions:')
     for hole in prompt.holes:
-        typer.echo(f'  ${hole.name} = {hole.value}' + (f'  ({hole.flag})' if hole.flag else ''))
+        typer.echo(
+            f'  ${hole.name} = {hole.value(agent)}' + (f'  ({hole.flag})' if hole.flag else '')
+        )
 
 
 @prompt_app.command(

@@ -279,6 +279,7 @@ class OtherHarness(Claude):
 
     platform = 'other'
     small_model = 'tiny'
+    review_skill = 'audit'
 
 
 def register_other_harness(replace: Replacer) -> None:
