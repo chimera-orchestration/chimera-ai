@@ -1,9 +1,12 @@
 import shutil
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Any
 import subprocess
 from pathlib import Path
 
+import psutil
+import pytest
 import yaml
 from giterator.testing import Repo
 from testfixtures import LogCapture, Replacer, TempDir, compare, not_there
@@ -24,6 +27,7 @@ from chimera.archive import (
 from chimera.git import Git
 from chimera.commands.doctor.checks import (
     OpenSessionCheck,
+    OrphanedProcessCheck,
     _persona,
     ArchiveSchemaCheck,
     HarnessContractCheck,
@@ -52,9 +56,12 @@ from chimera.commands.doctor.checks import (
 from chimera.commands.doctor.core import Check, Exclusions, Finding
 from chimera.commands.hook import install as hook_install
 from chimera.commands.init import TEMPLATE
-from tests.cli import HeadlessRun, capture_runs, register_other_harness
+from chimera.config import UserError
+from chimera.reaper import Straggler
+from tests.cli import HeadlessRun, capture_runs, full_capture, register_other_harness
 from tests.test_archive import legacy_archive, legacy_row, orphan_events
 from chimera.worktrees import is_dirty, registered_worktrees
+from tests.spawn import Orphans, orphans, running
 
 
 def _ws(tmpdir: TempDir):
@@ -2458,3 +2465,112 @@ class TestReviewSkill:
         asked = _offering(replace)
         compare(_run(ReviewSkillCheck(), ws), expected=[])
         compare(asked, expected=[])
+
+
+STOPPED_ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
+
+
+@pytest.fixture
+def spawned() -> Iterator[Orphans]:
+    with orphans() as spawned:
+        yield spawned
+
+
+def _left_behind(pid: int, cwd: Path) -> str:
+    process = psutil.Process(pid)
+    straggler = Straggler(
+        pid, process.create_time(), STOPPED_ID, cwd.resolve(), ' '.join(process.cmdline())
+    )
+    return f'{straggler} is still running in {straggler.cwd}, left by session 3cbdf6b8'
+
+
+class TestOrphanedProcesses:
+    def _worktree(self, tmpdir: TempDir, ws: Path) -> Path:
+        tmpdir.dump(ws / 'proj' / 'config.yaml', {'kind': 'project', 'repo': str(ws / 'repo')})
+        return tmpdir.makedir(ws / 'proj' / 'worktrees' / 'g@agent')
+
+    def test_nothing_claimed_is_silent(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        ws = _ws(tmpdir)
+        spawned.spawn(['/bin/sh', '-c', 'sleep 60; true'], self._worktree(tmpdir, ws))
+        replace.on_class(Claude.live, lambda self, cwd=None: [])
+        compare(_run(OrphanedProcessCheck(), ws, fix=True), expected=[])
+
+    def test_reports_what_a_dead_session_left_running(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        ws = _ws(tmpdir)
+        worktree = self._worktree(tmpdir, ws)
+        pid = spawned.sleeper(worktree, session=STOPPED_ID)
+        replace.on_class(Claude.live, lambda self, cwd=None: [])
+        compare(
+            _run(OrphanedProcessCheck(), ws),
+            expected=[
+                Finding(
+                    'orphaned-processes',
+                    _left_behind(pid, worktree),
+                    resolved=False,
+                    fixable=True,
+                )
+            ],
+        )
+        assert running(pid)
+
+    def test_fix_reaps_it_even_once_its_worktree_is_gone(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        ws = _ws(tmpdir)
+        worktree = self._worktree(tmpdir, ws)
+        pid = spawned.sleeper(worktree, session=STOPPED_ID)
+        message = _left_behind(pid, worktree)
+        shutil.rmtree(worktree)
+        replace.on_class(Claude.live, lambda self, cwd=None: [])
+        compare(
+            _run(OrphanedProcessCheck(), ws, fix=True),
+            expected=[Finding('orphaned-processes', message, resolved=True, fixable=True)],
+        )
+        assert not running(pid)
+
+    def test_an_excluded_one_is_left_running(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        ws = _ws(tmpdir)
+        pid = spawned.sleeper(self._worktree(tmpdir, ws), session=STOPPED_ID)
+        replace.on_class(Claude.live, lambda self, cwd=None: [])
+        [finding] = _run(OrphanedProcessCheck(), ws, fix=True, exclude=Exclusions((f'pid {pid}',)))
+        assert not finding.resolved
+        assert running(pid)
+
+    def test_one_that_will_not_die_stays_unresolved(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        ws = _ws(tmpdir)
+        pid = spawned.sleeper(self._worktree(tmpdir, ws), session=STOPPED_ID)
+        replace.on_class(Claude.live, lambda self, cwd=None: [])
+
+        def stubborn(stragglers: Any) -> None:
+            raise UserError('still running')
+
+        replace.in_module(doctor_checks.reap, stubborn, module=doctor_checks)
+        with full_capture() as log:
+            [finding] = _run(OrphanedProcessCheck(), ws, fix=True)
+        assert not finding.resolved
+        log.check(
+            {
+                'level': 'ERROR',
+                'message': 'doctor: straggler not reaped',
+                'pid': pid,
+                'error': 'still running',
+            }
+        )
+
+    def test_a_live_sessions_work_is_left_alone(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        ws = _ws(tmpdir)
+        worktree = self._worktree(tmpdir, ws)
+        spawned.sleeper(worktree, session=STOPPED_ID)
+        session = AgentSession(STOPPED_ID, 'proj@g@agent', 'busy', worktree, None, pid=4242)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session])
+        compare(_run(OrphanedProcessCheck(), ws, fix=True), expected=[])

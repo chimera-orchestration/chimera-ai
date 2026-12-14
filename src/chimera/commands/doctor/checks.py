@@ -33,6 +33,7 @@ from chimera.commands.hook import install as hook_install
 from chimera.commands.init import TEMPLATE
 from chimera.config import UserError, WorkspaceConfig, load_config
 from chimera.git import Git
+from chimera.reaper import left_behind, reap
 from chimera.worktrees import (
     AGENT,
     HUMAN,
@@ -407,6 +408,37 @@ class OpenSessionCheck:
         # worse than one reporting none
         closed = reconcile(workspace, listing) if fixing else []
         yield Finding(self.name, message, resolved=len(closed) == len(open_rows), fixable=True)
+
+
+class OrphanedProcessCheck:
+    """
+    No process a dead session started is still running anywhere in the workspace.
+
+    ``ch agent stop`` and the goal sweeps reap what they stop, but a session that died on
+    its own, or was stopped by hand or by a chimera that predates reaping, leaves its
+    background commands behind: two ``ch msg watch`` processes once ran for ten days in the
+    worktrees of agents long stopped. This finds them by the claim the harness reads off
+    each process (:func:`chimera.reaper.left_behind`) — in a goal worktree, still there or
+    since removed, or a project or workspace dir a chat ran it in — and ``--fix`` reaps them — SIGTERM and wait, never
+    SIGKILL. A process nothing claims, a human's shell among them, is never reported.
+    """
+
+    name = 'orphaned-processes'
+
+    def run(self, workspace: Path, fix: bool, exclude: Exclusions) -> Iterator[Finding]:
+        for straggler in left_behind(workspace):
+            message = f'{straggler} is still running in {straggler.cwd}, left by {straggler.by}'
+            resolved = False
+            if fix and not exclude.matches(self.name, message):
+                try:
+                    reap([straggler])
+                except UserError as error:
+                    logger.bind(pid=straggler.pid, error=str(error)).error(
+                        'doctor: straggler not reaped'
+                    )
+                else:
+                    resolved = True
+            yield Finding(self.name, message, resolved=resolved, fixable=True)
 
 
 class HarnessContractCheck:
@@ -1260,6 +1292,7 @@ CHECKS: tuple[Check, ...] = (
     HarnessContractCheck(),
     ReviewSkillCheck(),
     OpenSessionCheck(),
+    OrphanedProcessCheck(),
     StaleHumanWorktreeCheck(),
     InertBranchCheck(),
     LegacyWorktreeSeparatorCheck(),

@@ -398,6 +398,14 @@ add/retire via the `CHECKS` tuple). Current checks:
   consulted is not a harness reporting nothing, so with `claude` off the PATH it closes
   nothing rather than declaring the machine empty. Skipped entirely while the archive still
   needs a schema repair — those checks own that, and nothing here can read it yet
+- **orphaned-processes** — no process a session no harness reports live started is still
+  running anywhere in the workspace — a goal worktree, still there or since removed (a
+  deleted cwd still reports its old path), or a project/workspace dir a chat ran it in. Claimed by the harness's own evidence
+  (`chimera.reaper.left_behind`, the same rule `goal finish` sweeps with), so a human's
+  shell is never reported. Exists because two `ch msg watch` background commands ran for ten
+  days after their agents were stopped. `--fix` reaps each (SIGTERM and wait, never SIGKILL);
+  one that won't die stays unresolved. The registry is asked only once something is claimed,
+  and an unavailable harness means nothing is reported, as for `open-sessions`
 - **human-worktrees** — remove leftover `{goal}-human` worktrees from the old per-actor layout when
   clean (no uncommitted changes, no unmerged commits); the bare `{goal}/human` branch survives
 - **inert-branches** — delete a known goal's non-agent actor branch (`{goal}/human`, `reviewer`, `pr`,
