@@ -39,6 +39,7 @@ from chimera.commands.doctor.checks import (
     OccupancyWarningCheck,
     OrphanedWorktreeCheck,
     ProjectConfigCheck,
+    ReviewSkillCheck,
     RuntimeStateDirCheck,
     ShellCompletionCheck,
     StaleHumanWorktreeCheck,
@@ -2363,3 +2364,97 @@ class TestBgIsolation:
         ws = _ws(tmpdir)
         _run(BgIsolationCheck(), ws, fix=True)
         compare(_run(BgIsolationCheck(), ws, fix=True), expected=[])  # nothing left to do
+
+
+def _offering(replace: Replacer, *offered: str) -> list[Path]:
+    """
+    Make the harness answer :meth:`~chimera.agents.Agent.skills` with ``offered``; the
+    cwds it was asked in come back.
+    """
+    asked: list[Path] = []
+
+    def skills(self: Claude, cwd: Path) -> frozenset[str]:
+        asked.append(cwd)
+        return frozenset(offered)
+
+    replace.on_class(Claude.skills, skills)
+    return asked
+
+
+class TestReviewSkill:
+    def test_an_offered_skill_is_silent(self, tmpdir: TempDir, replace: Replacer) -> None:
+        ws = _ws(tmpdir)
+        asked = _offering(replace, 'clear', 'code-review')
+        compare(_run(ReviewSkillCheck(), ws), expected=[])
+        compare(asked, expected=[ws])
+
+    def test_a_skill_gone_from_the_harness_is_reported(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        _offering(replace, 'clear', 'review')
+        compare(
+            _run(ReviewSkillCheck(), _ws(tmpdir)),
+            expected=[
+                Finding(
+                    'review-skill',
+                    'claude no longer offers code-review, the skill ch review runs by default '
+                    '— set Claude.review_skill to its current review skill',
+                    resolved=False,
+                    fixable=False,
+                )
+            ],
+        )
+
+    def test_follows_the_workspace_harness(self, tmpdir: TempDir, replace: Replacer) -> None:
+        ws = _ws(tmpdir)
+        tmpdir.dump(ws / 'config.yaml', {'kind': 'workspace', 'agent': {'harness': 'other'}})
+        register_other_harness(replace)
+        _offering(replace, 'code-review')
+        compare(
+            _run(ReviewSkillCheck(), ws),
+            expected=[
+                Finding(
+                    'review-skill',
+                    'other no longer offers audit, the skill ch review runs by default '
+                    '— set OtherHarness.review_skill to its current review skill',
+                    resolved=False,
+                    fixable=False,
+                )
+            ],
+        )
+
+    def test_a_harness_that_cannot_answer_is_reported(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        def skills(self: Claude, cwd: Path) -> frozenset[str]:
+            raise RunError('claude exited 1')
+
+        replace.on_class(Claude.skills, skills)
+        compare(
+            _run(ReviewSkillCheck(), _ws(tmpdir)),
+            expected=[
+                Finding(
+                    'review-skill',
+                    'could not ask claude which skills it offers: claude exited 1',
+                    resolved=False,
+                    fixable=False,
+                )
+            ],
+        )
+
+    def test_an_absent_harness_is_skipped(self, tmpdir: TempDir, replace: Replacer) -> None:
+        replace.in_environ('PATH', '')
+        asked = _offering(replace)
+        with LogCapture(LoguruSource(('message', 'extra'), level='INFO')) as log:
+            compare(_run(ReviewSkillCheck(), _ws(tmpdir)), expected=[])
+        compare(asked, expected=[])
+        log.check(('doctor: review skill not checked', {'harness': 'claude'}))
+
+    def test_a_workspace_config_naming_no_known_harness_is_left_to_its_check(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        ws = _ws(tmpdir)
+        tmpdir.dump(ws / 'config.yaml', {'kind': 'workspace', 'agent': {'harness': 'ghost'}})
+        asked = _offering(replace)
+        compare(_run(ReviewSkillCheck(), ws), expected=[])
+        compare(asked, expected=[])

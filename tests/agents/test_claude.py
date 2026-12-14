@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import subprocess
@@ -19,6 +20,7 @@ from chimera.agents import Agent, AgentSession, RunError, Tools
 from chimera.agents.claude import (
     ENV_FILE_VAR,
     READONLY_TOOLS,
+    SKILLS_REQUEST,
     Claude,
     _Cancelled,
     _output,
@@ -855,12 +857,104 @@ class TestStop:
         compare(calls, expected=[session])
 
 
+def _initialized(*commands: str, subtype: str = 'success', error: str | None = None) -> str:
+    """
+    The control_response line claude answers an ``initialize`` request with, trimmed.
+    """
+    response: dict[str, object] = {
+        'commands': [{'name': name, 'description': '', 'argumentHint': ''} for name in commands],
+        'claude_code_version': '2.1.346',
+    }
+    body: dict[str, object] = {'subtype': subtype, 'request_id': 'chimera-skills'}
+    body.update({'error': error} if error is not None else {'response': response})
+    return json.dumps({'type': 'control_response', 'response': body}) + '\n'
+
+
+_HOOK_LINE = '{"type": "system", "subtype": "hook_started", "hook_event": "SessionStart"}\n'
+
+_SKILLS_ARGV = [
+    'claude',
+    '-p',
+    '--bare',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+]
+
+
 class TestReviewSkill:
     def test_is_the_built_in_pr_reviewer(self) -> None:
         compare(Claude.review_skill, expected='code-review')
 
     def test_command_runs_it_at_high_effort_on_the_target(self) -> None:
         compare(Claude().review_command('43101'), expected='/code-review high 43101')
+
+
+class TestSkills:
+    def test_lists_what_a_session_would_be_offered(
+        self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        Popen = _printed(replace, _HOOK_LINE + _initialized('code-review', 'clear'))
+        cwd = tmpdir.makedir('ws')
+        compare(Claude().skills(cwd), expected=frozenset({'code-review', 'clear'}))
+        root = Popen.all_calls[0]
+        compare(root.args[0], expected=_SKILLS_ARGV)
+        compare(root.kwargs['cwd'], expected=cwd)
+        # the request then EOF: no user message is ever sent, so no model turn can start
+        assert Popen.all_calls[0].communicate(SKILLS_REQUEST, timeout=30.0) in Popen.all_calls
+        full_logs.check(
+            {'level': 'INFO', 'message': 'agent: skills', 'version': '2.1.346', 'count': 2}
+        )
+
+    def test_the_request_is_initialize_and_nothing_else(self) -> None:
+        compare(
+            [json.loads(line) for line in SKILLS_REQUEST.split('\n') if line],
+            expected=[
+                {
+                    'type': 'control_request',
+                    'request_id': 'chimera-skills',
+                    'request': {'subtype': 'initialize'},
+                }
+            ],
+        )
+
+    def test_an_error_response_raises_its_reason(self, tmpdir: TempDir, replace: Replacer) -> None:
+        _printed(replace, _initialized(subtype='error', error='not now'))
+        with ShouldRaise(RunError('claude would not list its skills: not now')):
+            Claude().skills(tmpdir.makedir('ws'))
+
+    def test_an_error_response_without_a_reason_still_raises(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        _printed(replace, json.dumps({'type': 'control_response', 'response': {}}) + '\n')
+        with ShouldRaise(RunError('claude would not list its skills: no reason given')):
+            Claude().skills(tmpdir.makedir('ws'))
+
+    def test_no_response_at_all_raises(self, tmpdir: TempDir, replace: Replacer) -> None:
+        _printed(replace, _HOOK_LINE + 'not json\n')
+        with ShouldRaise(RunError('claude answered without listing its skills')):
+            Claude().skills(tmpdir.makedir('ws'))
+
+    def test_a_failed_probe_raises_like_a_failed_run(
+        self, tmpdir: TempDir, replace: Replacer, full_logs: LogCapture
+    ) -> None:
+        Popen = MockPopen()
+        replace.in_module(subprocess.Popen, Popen)
+        Popen.set_default(behaviour=_raising(FileNotFoundError('no claude')))
+        cwd = tmpdir.makedir('ws')
+        with ShouldRaise(RunError('claude could not be run: no claude')):
+            Claude().skills(cwd)
+        full_logs.check(
+            {
+                'level': 'WARNING',
+                'message': 'agent: run failed',
+                'run': 'skills',
+                'cwd': str(cwd),
+                'error': 'no claude',
+            }
+        )
 
 
 def test_print_args_defaults() -> None:

@@ -380,6 +380,14 @@ add/retire via the `CHECKS` tuple). Current checks:
   fixable — each finding says a harness changed under us, which is a human's to read. Each run
   logs how many sessions it checked and every harness version seen, so a build this doc has
   never validated is visible too
+- **review-skill** — the workspace harness (its `agent:` block, else the default) still
+  offers `Agent.review_skill`, the skill `ch review`'s default step runs. Asked through
+  `Agent.skills`, which costs no model turn (claude's probe and what it was observed to do
+  are in `agent-docs/sessions.md`, *Listing skills without a model turn*). The check exists
+  because claude renamed `/review` to `/code-review` and a review agent quietly substituted
+  a manual pass that went unnoticed. A harness not on the PATH is skipped (logged); one that can't
+  answer, or no longer lists the skill, is a finding. Never fixable: the cure is a one-line
+  change to the adapter's `review_skill`
 - **open-sessions** — no archived session is still marked open that no harness reports
   running. A session killed, crashed or cut off with its machine never fires its end hook,
   and an open row outranks the closed ones a resume chooses between; `reconcile` has always

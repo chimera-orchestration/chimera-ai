@@ -149,7 +149,8 @@ alone:
 Unpassed, that step runs your harness's own review skill on the PR — for
 Claude Code, ``/code-review high 7`` — and tells the agent that if the skill
 isn't there, the first line of its report must say so before it reviews the
-diff by hand, so a missing skill can't pass unnoticed. ``ch review --dry``
+diff by hand, so a missing skill can't pass unnoticed. ``ch doctor`` checks
+the skill is still there, without spending a model turn. ``ch review --dry``
 prints the whole prompt, step included. Everything else in the prompt comes
 from the template — which you can take over.
 

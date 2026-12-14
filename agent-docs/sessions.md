@@ -25,7 +25,9 @@ will drift. Detection must be free and automatic — no one will remember to re-
   change.
 - **Cheap capability probes**: `claude --help` still offering `--session-id` is a free grep;
   behaviours needing a real session (does `--bg` still refuse it?) are re-run by hand and the
-  result stamped here with its version.
+  result stamped here with its version. Doctor's `review-skill` check is one that runs on
+  its own: it asks the harness which skills it ships (*Listing skills without a model turn*,
+  below) and fails when the one `ch review` runs is gone.
 
 ## Claude Code (observed 2.1.212–2.1.220)
 
@@ -265,6 +267,34 @@ asymmetry is on file, not as a suggestion.
 - Every launch is accompanied by more SessionStart firings than there are conversations —
   budget for it when reasoning about "how many sessions are in this directory".
 
+### Listing skills without a model turn
+
+Observed 2.1.346 (2026-12-14), probed by hand from a scratch directory:
+
+- **The SDK's `initialize` control request answers it.** `claude -p --input-format
+  stream-json --output-format stream-json --verbose`, fed one line,
+  `{"type": "control_request", "request_id": "…", "request": {"subtype": "initialize"}}`,
+  then EOF, writes a `control_response` whose `response.response.commands` lists every skill
+  and slash command (`name`, `description`, `argumentHint`) beside `claude_code_version`,
+  then exits 0 on its own after 0.4–0.6 s. No user message ever exists, so no turn can start,
+  and no transcript is written: the cwd gets no folder under `~/.claude/projects`.
+- **The `system`/`init` event is no use for this.** With stream-json input it is held back
+  until the first user message: 20 s with stdin left open produced two hook events and no
+  init. With a text prompt it does arrive, but only ahead of the model call the prompt starts.
+- **`--bare` keeps the probe quiet and leaves it unable to reach a model.** It skips hooks, so
+  no SessionStart or SessionEnd fires and the archive gets no row. It also never reads
+  OAuth or the keychain, so with `ANTHROPIC_API_KEY` unset there were no credentials to call
+  a model with, and `initialize` still answered. It lists built-ins only: 52–53 commands,
+  where the same probe without `--bare` listed 137 (user skills, plugin skills and MCP
+  prompts drop out). `code-review` is a built-in and appears both ways. `review` appears in
+  neither, which is the rename this probe was written to catch.
+- **`--disable-slash-commands` empties the list** (0 commands), so a session launched with it
+  can run no review skill at all.
+
+`Claude.skills` is the `--bare` probe, because the question doctor asks is whether the harness
+still ships its reviewer, and that is a built-in. If a review skill ever comes from a plugin
+or from the user, the probe has to drop `--bare`, and it then fires hooks on every run.
+
 ## What this means for chimera
 
 **Identity comes from the launcher, but not from the environment.** A launcher records a
@@ -339,6 +369,8 @@ lives *inside* `Claude` and appears nowhere in the interface:
 | `addressable(payload, env)` | may this session hold an address? | no `agent_type`, entrypoint ≠ `sdk-cli` |
 | `lifecycle(payload)` | started, resumed, or branched from another? | `source`, mapping `fork` → branched |
 | `stop(session)` | end it | `claude stop <id>` for background, SIGTERM otherwise |
+| `review_command(target)` | what does a session type to review this PR? | `/code-review high <target>` |
+| `skills(cwd)` | which skills would a session here be offered, without a model turn? | the `initialize` probe above |
 
 Note what is *not* asked: whether a launch is allowed. An adapter reports what its registry
 claims is live; which of those count as occupants is chimera's policy, applied by the launchers
@@ -346,7 +378,8 @@ claims is live; which of those count as occupants is chimera's policy, applied b
 importing the higher one, which is how the layering announced itself.
 
 The line: **declare data chimera must compare against** (`platform`, `restricted`'s bypass
-spellings — chimera matches user input against these), **encapsulate every decision the
+spellings — chimera matches user input against these — and `review_skill`, which doctor
+matches against `skills`), **encapsulate every decision the
 harness itself makes**. A capability flag chimera would branch on is a decision wearing a
 fact's clothing; push it behind a method.
 

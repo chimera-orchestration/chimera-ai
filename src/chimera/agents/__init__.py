@@ -144,8 +144,9 @@ class Agent(ABC):
 
     review_skill: ClassVar[str]
     """
-    The harness's own pull-request review skill, which ``ch review``'s default step runs
-    (:meth:`review_command`), so a harness renaming it is a one-line change here.
+    The harness's own pull-request review skill: ``ch review``'s default step runs it
+    (:meth:`review_command`) and doctor's ``review-skill`` check looks for it in
+    :meth:`skills`, so a harness renaming it is a one-line change here, caught by doctor.
     """
 
     restricted: ClassVar[frozenset[str]] = frozenset()
@@ -242,6 +243,17 @@ class Agent(ABC):
     def review_command(self, target: str) -> str:
         """
         What a session types to run ``review_skill`` on ``target``, a PR number or URL.
+        """
+        ...
+
+    @abstractmethod
+    def skills(self, cwd: Path) -> frozenset[str]:
+        """
+        Every skill and command a session started in ``cwd`` would be offered.
+
+        Asked of the harness without a model turn — liveness and checks never cost one —
+        and raising :class:`RunError` when it can't answer, never an empty set: an empty
+        answer would read as every skill having gone.
         """
         ...
 

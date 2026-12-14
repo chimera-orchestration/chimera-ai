@@ -91,6 +91,35 @@ READONLY_TOOLS = (
 )
 
 
+SKILLS_REQUEST = (
+    json.dumps(
+        {
+            'type': 'control_request',
+            'request_id': 'chimera-skills',
+            'request': {'subtype': 'initialize'},
+        }
+    )
+    + '\n'
+)
+"""
+The stream-json control request the Agent SDK opens a session with; its answer lists the
+session's ``commands`` — every skill and slash command — before any user message exists.
+"""
+
+# --bare: no hooks (so no archive row per probe) and no credentials read, so no model call
+# could be made even by mistake; built-in skills are still listed
+_SKILLS_ARGS = (
+    '-p',
+    '--bare',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+)
+_SKILLS_TIMEOUT = 30.0
+
+
 def _env_file_id(env: Mapping[str, str]) -> str | None:
     """The session id ``$CLAUDE_ENV_FILE`` names, or ``None`` when it names none.
 
@@ -314,24 +343,7 @@ class Claude(Agent):
         _refuse_reopening(tools, extra)
         argv = ['claude', *_print_args(extra, model, context, tools), *extra, prompt]
         failed = logger.bind(run=name, cwd=str(cwd))
-        try:
-            stdout = _output(argv, cwd, input, timeout, cancel)
-        except _Cancelled:
-            failed.bind(cancelled=True).warning('agent: run failed')
-            raise RunError('claude run was cancelled') from None
-        except subprocess.CalledProcessError as error:
-            stderr = _tail(error.stderr)
-            failed.bind(
-                returncode=error.returncode, stderr=stderr, stdout=_tail(error.stdout)
-            ).warning('agent: run failed')
-            reason = _envelope_result(error.stdout) or stderr.rsplit('\n', 1)[-1].strip()
-            raise RunError(reason or f'claude exited {error.returncode}') from error
-        except subprocess.TimeoutExpired as error:
-            failed.bind(timeout=timeout).warning('agent: run failed')
-            raise RunError(f'claude did not finish within {timeout:g}s') from error
-        except OSError as error:
-            failed.bind(error=str(error)).warning('agent: run failed')
-            raise RunError(f'claude could not be run: {error}') from error
+        stdout = _headless(argv, cwd, name, input, timeout, cancel)
         try:
             envelope = json.loads(stdout)
             text = str(envelope['result'])
@@ -357,6 +369,38 @@ class Claude(Agent):
         ``/code-review high <target>``: the skill takes its effort level first, then the PR.
         """
         return f'/{self.review_skill} high {target}'
+
+    def skills(self, cwd: Path) -> frozenset[str]:
+        """
+        The names claude answers an SDK ``initialize`` request with (:data:`SKILLS_REQUEST`).
+
+        Fed on stdin, then EOF, to a print-mode run reading stream-json input: claude
+        answers the control request, finds no user message, and exits 0 — no model turn
+        was ever possible (observed 2.1.346; see ``agent-docs/sessions.md``). The version
+        it reports lands on the ``agent: skills`` line, so a doctor run records which build
+        it vouched for. A failed run raises as :meth:`run` does; an error response, or no
+        response at all, raises too.
+        """
+        argv = ['claude', *_SKILLS_ARGS]
+        stdout = _headless(argv, cwd, 'skills', SKILLS_REQUEST, _SKILLS_TIMEOUT, None)
+        for line in stdout.split('\n'):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get('type') != 'control_response':
+                continue
+            answer = event.get('response') or {}
+            if answer.get('subtype') != 'success':
+                reason = answer.get('error') or 'no reason given'
+                raise RunError(f'claude would not list its skills: {reason}')
+            listed = answer['response']
+            names = frozenset(str(command['name']) for command in listed['commands'])
+            logger.bind(version=listed.get('claude_code_version'), count=len(names)).info(
+                'agent: skills'
+            )
+            return names
+        raise RunError('claude answered without listing its skills')
 
     def session_id_from_env(self) -> str | None:
         """``$CLAUDE_CODE_SESSION_ID`` — claude stamps it into every process it spawns.
@@ -539,6 +583,39 @@ class Claude(Agent):
         if returncode:
             raise subprocess.CalledProcessError(returncode, argv)
         return subprocess.CompletedProcess(argv, returncode)
+
+
+def _headless(
+    argv: Sequence[str],
+    cwd: Path,
+    name: str,
+    input: str,
+    timeout: float | None,
+    cancel: Event | None,
+) -> str:
+    """
+    :func:`_output`, with every way a headless run can fail logged and raised as
+    :class:`RunError` — the harness's own last word as the reason.
+    """
+    failed = logger.bind(run=name, cwd=str(cwd))
+    try:
+        return _output(argv, cwd, input, timeout, cancel)
+    except _Cancelled:
+        failed.bind(cancelled=True).warning('agent: run failed')
+        raise RunError('claude run was cancelled') from None
+    except subprocess.CalledProcessError as error:
+        stderr = _tail(error.stderr)
+        failed.bind(returncode=error.returncode, stderr=stderr, stdout=_tail(error.stdout)).warning(
+            'agent: run failed'
+        )
+        reason = _envelope_result(error.stdout) or stderr.rsplit('\n', 1)[-1].strip()
+        raise RunError(reason or f'claude exited {error.returncode}') from error
+    except subprocess.TimeoutExpired as error:
+        failed.bind(timeout=timeout).warning('agent: run failed')
+        raise RunError(f'claude did not finish within {timeout:g}s') from error
+    except OSError as error:
+        failed.bind(error=str(error)).warning('agent: run failed')
+        raise RunError(f'claude could not be run: {error}') from error
 
 
 @cache

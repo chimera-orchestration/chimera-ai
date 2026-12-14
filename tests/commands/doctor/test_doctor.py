@@ -18,6 +18,7 @@ from chimera.commands.doctor import (
     select_checks,
 )
 from chimera.commands.doctor import checks as doctor_checks
+from chimera.agents.claude import Claude
 from chimera.commands.doctor.core import Finding
 from chimera.commands.init import TEMPLATE
 from chimera.config import NotInWorkspaceError
@@ -46,6 +47,8 @@ def _no_chimera_checkout(replace: Replacer) -> None:
     )
     replace.in_module(doctor_checks.hook_install.missing_hooks, lambda _settings: [])
     replace.in_module(doctor_checks.bg_isolation_configured, lambda _settings: True)
+    # and review-skill would ask the real harness which skills it offers
+    replace.on_class(Claude.skills, lambda self, cwd: frozenset({Claude.review_skill}))
 
 
 def _env_not_set_message(workspace: Path) -> str:
@@ -326,6 +329,7 @@ def test_doctor_cli_verbose_lists_every_check(
                 '[state-dir] (ok)',
                 '[archive-schema] (ok)',
                 '[harness-contract] (ok)',
+                '[review-skill] (ok)',
                 '[open-sessions] (ok)',
                 '[human-worktrees] (ok)',
                 '[inert-branches] (ok)',
@@ -376,6 +380,7 @@ def test_doctor_cli_verbose_notes_the_chimera_checkout(
                 '[state-dir] (ok)',
                 '[archive-schema] (ok)',
                 '[harness-contract] (ok)',
+                '[review-skill] (ok)',
                 '[open-sessions] (ok)',
                 '[human-worktrees] (ok)',
                 '[inert-branches] (ok)',

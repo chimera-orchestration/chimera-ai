@@ -8,7 +8,7 @@ from pathlib import Path
 from giterator import GitError
 from loguru import logger
 
-from chimera.agents import BRANCHED, Tools
+from chimera.agents import BRANCHED, Agent, Tools
 from chimera.agents.registry import resolve_spec
 
 from chimera.archive import (
@@ -469,6 +469,65 @@ class HarnessContractCheck:
             sessions=len(sessions),
             versions=sorted({s.harness_version for s in sessions if s.harness_version}),
         ).info('doctor: harness contract checked')
+
+
+def workspace_agent(workspace: Path) -> Agent:
+    """
+    The harness the workspace's ``agent:`` block names, else the default one.
+
+    Doctor has no project, so the workspace level is the whole cascade here. A config that
+    won't load or names an unregistered harness raises :class:`UserError`.
+    """
+    config = load_config(workspace)
+    return resolve_spec(
+        None, None, config.agent if isinstance(config, WorkspaceConfig) else None
+    ).agent
+
+
+class ReviewSkillCheck:
+    """
+    The workspace's harness still offers the review skill ``ch review``'s default step runs.
+
+    Harnesses rename and drop their skills: claude's ``/review`` became ``/code-review``,
+    and a review agent told to run the old one quietly did a manual pass instead. The
+    adapter names the skill (``Agent.review_skill``); this asks the harness what a session
+    would be offered (``Agent.skills``), which costs no model turn, so it can run on every
+    doctor. A harness that isn't installed is skipped — nothing could be reviewed there —
+    and a config naming no usable harness is the config checks' to report.
+
+    Never fixable: the cure is pointing ``review_skill`` at whatever the harness calls its
+    reviewer now, which is a code change and a human's call.
+    """
+
+    name = 'review-skill'
+
+    def run(self, workspace: Path, fix: bool, exclude: Exclusions) -> Iterator[Finding]:
+        try:
+            agent = workspace_agent(workspace)
+        except UserError:
+            return
+        if not agent.available():
+            logger.bind(harness=agent.platform).info('doctor: review skill not checked')
+            return
+        try:
+            offered = agent.skills(workspace)
+        except UserError as error:  # RunError included
+            yield Finding(
+                self.name,
+                f'could not ask {agent.platform} which skills it offers: {error}',
+                resolved=False,
+                fixable=False,
+            )
+            return
+        if agent.review_skill not in offered:
+            yield Finding(
+                self.name,
+                f'{agent.platform} no longer offers {agent.review_skill}, the skill ch review '
+                f'runs by default — set {type(agent).__name__}.review_skill to its current '
+                f'review skill',
+                resolved=False,
+                fixable=False,
+            )
 
 
 class StaleHumanWorktreeCheck:
@@ -1144,11 +1203,7 @@ def commit_message(workspace: Path, diff: str) -> str:
     other.
     """
     try:
-        agent = resolve_spec(
-            None,
-            None,
-            config.agent if isinstance(config := load_config(workspace), WorkspaceConfig) else None,
-        ).agent
+        agent = workspace_agent(workspace)
         reply = agent.run(
             workspace,
             'workspace-clean',
@@ -1203,6 +1258,7 @@ CHECKS: tuple[Check, ...] = (
     RuntimeStateDirCheck(),
     ArchiveSchemaCheck(),
     HarnessContractCheck(),
+    ReviewSkillCheck(),
     OpenSessionCheck(),
     StaleHumanWorktreeCheck(),
     InertBranchCheck(),
