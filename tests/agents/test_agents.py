@@ -1,6 +1,7 @@
 from dataclasses import replace as replace_field
 from pathlib import Path
 
+import psutil
 from testfixtures import Replacer, compare
 
 import os
@@ -109,3 +110,11 @@ def test_idle_is_the_registry_saying_it_waits_between_turns() -> None:
 def test_a_status_the_harness_did_not_report_is_never_idle() -> None:
     # '?' is AgentSession's absent-status fallback: unknown must read as mid-turn
     assert not AgentSession('i', 'n', '?', Path('/w'), None).idle
+
+
+def test_a_harness_claims_no_process_unless_its_adapter_can_tell() -> None:
+    # the base class's defaults, reached past Claude's overrides: an adapter with no way of
+    # recognising its sessions' processes claims none, so none of them is ever reaped
+    process = psutil.Process()
+    assert Agent.owner(Claude(), process) is None
+    assert not Agent.wrapper(Claude(), process)

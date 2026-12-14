@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import Event
 from typing import ClassVar
 
+import psutil
 from loguru import logger
 
 from chimera.config import UserError
@@ -325,6 +326,28 @@ class Agent(ABC):
         must ask this first.
         """
         return True
+
+    def owner(self, process: psutil.Process) -> str | None:
+        """
+        The native id of this harness's session that started ``process``, if it can tell.
+
+        Asked of every process when chimera reaps what a stopped session left running, so
+        the evidence must survive the process being orphaned — its parent dead, itself
+        reparented — which rules out the process tree. ``None`` claims nothing, which is
+        the default: a process no adapter claims is never reaped, so a harness that can't
+        tell leaves its stragglers running rather than risk someone else's.
+        """
+        return None
+
+    def wrapper(self, process: psutil.Process) -> bool:
+        """
+        Whether ``process`` is the shell this harness runs one command in, alone in a
+        process session of its own — so everything in that session is that command's.
+
+        ``False`` by default, which keeps a reap to the processes :meth:`owner` claims one
+        by one: a process session chimera can't vouch for may be a terminal's.
+        """
+        return False
 
     @abstractmethod
     def reported(self, cwd: Path | None = None) -> list[AgentSession]:

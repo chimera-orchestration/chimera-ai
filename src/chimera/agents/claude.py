@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 
+import psutil
 from loguru import logger
 
 from chimera.agents import BRANCHED, RESUME, STARTUP, Agent, AgentSession, RunError, Tools
@@ -24,6 +25,23 @@ SESSION_ID_VAR = 'CLAUDE_CODE_SESSION_ID'
 """Claude stamps this into every process it spawns, so it survives where a launcher's own
 env overlay cannot (a pooled background worker, a fork). Observed reliable in all five
 start modes — but absent from the documented hook environment, so never trusted alone."""
+
+TASK_OUTPUT = re.compile(
+    r'/claude-\d+/[^/]+/(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+    r'/tasks/[^/]+\.output$'
+)
+"""
+Where claude points a background Bash command's stdout and stderr:
+``$TMPDIR/claude-<uid>/<cwd-slug>/<session-id>/tasks/<task>.output``. Inherited by all the
+command starts, and readable even for a process whose environment is not (a ``/bin`` binary
+on macOS), so it names the session behind a command orphaned long after the session ended.
+"""
+
+SNAPSHOT_DIR = '/.claude/shell-snapshots/'
+"""
+What claude's Bash wrapper sources first: ``zsh -c 'source ~/.claude/shell-snapshots/…
+&& eval '<command>' …'``, run as the leader of a process session of its own.
+"""
 
 ENV_FILE_VAR = 'CLAUDE_ENV_FILE'
 """The per-session shell file a SessionStart hook is handed, whose *parent directory* is
@@ -411,6 +429,37 @@ class Claude(Agent):
         hooks documentation guarantees, so :meth:`identity` never leans on it alone.
         """
         return os.environ.get(SESSION_ID_VAR) or None
+
+    def owner(self, process: psutil.Process) -> str | None:
+        """
+        The session whose command ``process`` is: ``$CLAUDE_CODE_SESSION_ID`` in its
+        environment, else the session directory of a task file it has open.
+
+        Both survive the process being orphaned, and both are inherited by whatever the
+        command starts. The environment comes first because claude stamps it directly, but
+        it is unreadable for a ``/bin`` binary on macOS, where the task file — a background
+        command's stdout — still answers. A process that has gone, or that we can't read,
+        claims nothing. Observed 2.1.346; see ``agent-docs/sessions.md``, *Background
+        commands outlive their session*.
+        """
+        try:
+            if id := process.environ().get(SESSION_ID_VAR):
+                return id
+            files = process.open_files()
+        except psutil.Error:
+            return None
+        return next((match['id'] for f in files if (match := TASK_OUTPUT.search(f.path))), None)
+
+    def wrapper(self, process: psutil.Process) -> bool:
+        """
+        Whether ``process`` is the shell claude runs a Bash command in: ``<shell> -c`` whose
+        script sources a shell snapshot first.
+        """
+        try:
+            argv = process.cmdline()
+        except psutil.Error:
+            return False
+        return len(argv) >= 3 and argv[1] == '-c' and SNAPSHOT_DIR in argv[2]
 
     def identity(self, payload: Mapping[str, object], env: Mapping[str, str]) -> str:
         """The session id a SessionStart payload names: its transcript's filename stem.

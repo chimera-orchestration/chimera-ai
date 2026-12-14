@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 from uuid import UUID
 
+import psutil
 import pytest
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 from testfixtures.popen import MockPopen, PopenBehaviour, Raises
@@ -32,6 +33,7 @@ from chimera.agents.claude import (
 )
 from chimera.config import UserError
 from chimera.processes import process_create_time
+from tests.spawn import Orphans, orphans, task_file
 
 
 def _registry(replace: Replacer, payload: str) -> MockPopen:
@@ -1343,3 +1345,68 @@ def test_a_background_start_cannot_name_its_session(tmpdir: TempDir, replace: Re
     Popen = _launched(replace)
     assert Claude().start(tmpdir.makedir('wt'), 'n', 'do it') is None
     assert '--session-id' not in Popen.all_calls[0].args[0]
+
+
+ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
+OTHER = '03228fbf-c344-4338-96f2-86422867f417'
+
+
+@pytest.fixture
+def spawned() -> Iterator[Orphans]:
+    with orphans() as spawned:
+        yield spawned
+
+
+class TestOwner:
+    def test_reads_the_session_id_claude_stamps_into_the_environment(
+        self, tmpdir: TempDir, spawned: Orphans
+    ) -> None:
+        pid = spawned.sleeper(tmpdir.path, session=ID)
+        compare(Claude().owner(psutil.Process(pid)), expected=ID)
+
+    def test_reads_the_session_from_a_background_commands_task_file(
+        self, tmpdir: TempDir, spawned: Orphans
+    ) -> None:
+        # a /bin binary's environment can't be read on macOS: the task file still can
+        pid = spawned.spawn(['sleep', '60'], tmpdir.path, stdout=task_file(tmpdir.path, ID))
+        compare(Claude().owner(psutil.Process(pid)), expected=ID)
+
+    def test_prefers_the_environment_to_a_task_file(
+        self, tmpdir: TempDir, spawned: Orphans
+    ) -> None:
+        pid = spawned.sleeper(tmpdir.path, session=ID, stdout=task_file(tmpdir.path, OTHER))
+        compare(Claude().owner(psutil.Process(pid)), expected=ID)
+
+    def test_a_file_that_is_not_a_task_file_names_nobody(
+        self, tmpdir: TempDir, spawned: Orphans
+    ) -> None:
+        out = tmpdir / 'claude-1' / 'slug' / 'not-a-session' / 'tasks' / 'b1.output'
+        out.parent.mkdir(parents=True)
+        pid = spawned.spawn(['sleep', '60'], tmpdir.path, stdout=out)
+        assert Claude().owner(psutil.Process(pid)) is None
+
+    def test_an_unmarked_process_has_no_owner(self, tmpdir: TempDir, spawned: Orphans) -> None:
+        pid = spawned.sleeper(tmpdir.path)
+        assert Claude().owner(psutil.Process(pid)) is None
+
+    def test_a_process_gone_since_the_scan_has_no_owner(self) -> None:
+        with subprocess.Popen(['true']) as child:
+            process = psutil.Process(child.pid)
+        assert Claude().owner(process) is None
+
+
+class TestWrapper:
+    def test_recognises_the_shell_claude_runs_a_bash_command_in(
+        self, tmpdir: TempDir, spawned: Orphans
+    ) -> None:
+        pid = spawned.wrapped(tmpdir.path, tmpdir.path, stdout=tmpdir / 'out')
+        assert Claude().wrapper(psutil.Process(pid))
+
+    def test_a_plain_shell_is_not_one(self, tmpdir: TempDir, spawned: Orphans) -> None:
+        pid = spawned.spawn(['/bin/sh', '-c', 'sleep 60; true'], tmpdir.path)
+        assert not Claude().wrapper(psutil.Process(pid))
+
+    def test_a_process_gone_since_the_scan_is_not_one(self) -> None:
+        with subprocess.Popen(['true']) as child:
+            process = psutil.Process(child.pid)
+        assert not Claude().wrapper(process)

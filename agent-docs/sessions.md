@@ -248,6 +248,48 @@ leaves a row. Hence
 SIGTERM and falls back to SIGKILL only after `_STOP_GRACE`. A second signal does not
 force-quit it, so Ctrl-C (the terminal's SIGINT, then ours) still closes the session.
 
+### Background commands outlive their session
+
+Observed 2.1.346 on macOS (2026-12-14), from inside a session and with two throwaway
+haiku sessions in a scratch directory:
+
+- **Every Bash tool call gets its own process session.** claude spawns a wrapper,
+  `/bin/zsh -c 'source ~/.claude/shell-snapshots/snapshot-zsh-<ts>-<rand>.sh … && eval
+  '<command>' < /dev/null && pwd -P >| /tmp/claude-<rand>-cwd'`, as a `setsid` session
+  leader (sid = pgid = its own pid, no controlling tty); the command runs inside it. So
+  nothing a session runs shares the serving process's group or session, and no signal
+  aimed at claude's group or terminal reaches it.
+- **A background Bash command's stdout and stderr are a task file**:
+  `$TMPDIR/claude-<uid>/<cwd-slug>/<session-id>/tasks/<task>.output`, inherited by
+  everything the command starts. The serving claude process holds the same files open to
+  read them. A **Monitor** command's stdout is a socket to claude instead.
+- **claude stamps `CLAUDE_CODE_SESSION_ID` into each command's environment**, inherited
+  by its descendants. On macOS a process's environment can't be read for platform
+  binaries (`/bin/zsh`, `/bin/sleep`: psutil and `ps -E` both see it empty), so the
+  wrapper and anything from `/bin` show no marker there. Python, `uv`, node and the like
+  read fine. The open files are readable for every process of ours.
+- **`claude stop <short>` on a `--bg` job left its background Bash command running**:
+  the wrapper and its `sleep` were reparented to pid 1, still in their own session, cwd
+  unchanged, stdout still on the task file. The job's Monitor command died with it. The
+  registry dropped the job at once, so an orphan does *not* keep a stopped session
+  listed as busy.
+- **SIGTERM to a one-shot `claude -p` took its background command down with it.** Its
+  own shutdown cleans up; the `--bg` stop path evidently skips that.
+- **A process whose cwd is deleted still reports the old path** (psutil on macOS), so a
+  straggler from a removed worktree is still recognisable by where it was.
+
+The two orphaned `ch msg watch` processes behind this (14 Dec, cwds in the
+`unicode-error` and `resume-lost-fallback` worktrees, ten days old) fit the stop path:
+both agents had been stopped, and each watch was a background command.
+
+So stopping a session must reap its processes itself, and it can only find them by
+evidence that survives reparenting. `Claude.owner` reads it per process: the environment
+id first, then a task file's session directory. `Claude.wrapper` recognises the wrapper
+by its shell-snapshot argv, which lets chimera take a whole command session that
+contains one marked process (a `sleep` under a marked wrapper, a marked `ch` under a
+Monitor's wrapper) — never a session that might be a terminal's. What chimera does with
+that is in `agent-docs/workspace-layout.md`, *Worktrees*, under `ch agent stop`.
+
 ### What a hook can and cannot stop
 
 `SessionStart` **cannot block** (documented): exit code 2 renders stderr to the user as a hook

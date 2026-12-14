@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 from giterator import Git
 from loguru import logger
@@ -191,6 +192,36 @@ def _no_live_archive(tmpdir: TempDir, replace: Replacer) -> None:
         return real(cls, path)
 
     replace.on_class(Archive.open, classmethod(guarded))
+
+
+@pytest.fixture(autouse=True)
+def _no_host_processes(tmpdir: TempDir, replace: Replacer) -> None:
+    """
+    Let a test's process scan see only the processes standing in its own directory.
+
+    ``psutil.process_iter`` is the chokepoint for "what is running on this machine", and the
+    answer is the host's by construction: the suite runs inside claude, beside real agents
+    whose background commands carry the very markers the reaper looks for. A test that
+    scanned the real table would have its outcome decided by whatever else is running —
+    and a reap built on that scan would signal it. Filtering by cwd is positional, like
+    :func:`_no_live_archive`: every process a test spawns starts in its ``tmpdir`` (pytest
+    itself is chdir'd there too, which is what the reaper's own refusal to touch its caller
+    is for).
+    """
+    real = psutil.process_iter
+    own = tmpdir.path.resolve()
+
+    def guarded(*args: Any, **kw: Any) -> Iterator[psutil.Process]:
+        for process in real(*args, **kw):
+            try:
+                cwd = Path(process.cwd()).resolve()
+            except psutil.Error:
+                continue
+            if cwd.is_relative_to(own):
+                yield process
+
+    guarded.__module__, guarded.__name__ = real.__module__, real.__name__
+    replace.in_module(psutil.process_iter, guarded)
 
 
 @pytest.fixture(autouse=True)
