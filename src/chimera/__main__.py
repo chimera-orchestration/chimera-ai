@@ -121,6 +121,7 @@ from chimera.prime import replacement
 from chimera.prime import resolve_role
 from chimera.addresses import Actor, Captain
 from chimera.processes import process_ancestry as _process_ancestry
+from chimera.reaper import Straggler
 from chimera.worktrees import (
     AGENT,
     require_valid_actor,
@@ -1401,6 +1402,7 @@ def worktree_rm(
     dry_run = Dry(dry)
     result = _worktree_remove(p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run)
     _report_stopped(result.stopped, dry_run)
+    _report_reaped(result.reaped, dry_run)
     _report_removed(list(result.removed), goal, dry_run)
 
 
@@ -1623,6 +1625,7 @@ def goal_merge(
         verb = dry_run.verb('Checked out', 'Would check out')
         typer.echo(f'{verb} {landed.branch} at {landed.where} (was {landed.was})')
     _report_stopped(result.stopped, dry_run)
+    _report_reaped(result.reaped, dry_run)
     _report_removed(list(result.removed), goal, dry_run)
 
 
@@ -1688,6 +1691,7 @@ def goal_finish(
     dry_run = Dry(dry)
     result = _worktree_remove(p.repo, p.worktrees, goal, force, fetch=not offline, dry=dry_run)
     _report_stopped(result.stopped, dry_run)
+    _report_reaped(result.reaped, dry_run)
     _report_removed(list(result.removed), goal, dry_run)
 
 
@@ -1809,8 +1813,9 @@ def agent_stop(
     worktree = worktree_path(p.worktrees, g, a)
     dry_run = Dry(dry)
     stopped = _agent_stop(worktree, dry_run)
-    _report_stopped(stopped, dry_run)
-    if not stopped:
+    _report_stopped(stopped.sessions, dry_run)
+    _report_reaped(stopped.reaped, dry_run)
+    if not stopped.sessions:
         typer.echo(f'No live agent in {worktree}')
 
 
@@ -2104,6 +2109,12 @@ def _report_stopped(stopped: Sequence[AgentSession], dry: Dry = Dry()) -> None:
     verb = dry.verb('Stopped', 'Would stop')
     for session in stopped:
         typer.echo(f'{verb} {session.name} (pid {session.pid})')
+
+
+def _report_reaped(reaped: Sequence[Straggler], dry: Dry = Dry()) -> None:
+    verb = dry.verb('Reaped', 'Would reap')
+    for straggler in reaped:
+        typer.echo(f'{verb} {straggler}, left running by {straggler.by}')
 
 
 def _strip_restricted_options(command: Command) -> None:

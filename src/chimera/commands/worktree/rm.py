@@ -6,10 +6,11 @@ from loguru import logger
 
 from chimera.agent_env import ai_session
 from chimera.agents import AgentSession
-from chimera.commands.agent import live, stop
+from chimera.commands.agent import Stopped, live, stop
 from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.git import Git
+from chimera.reaper import Straggler, left_behind, reap
 from chimera.worktrees import (
     SEP,
     base_ref,
@@ -26,11 +27,13 @@ from chimera.worktrees import (
 @dataclass(frozen=True)
 class RemoveResult:
     """
-    What the sweep did: sessions stopped first, then worktrees removed.
+    What the sweep did: sessions stopped first, what they left running reaped, then
+    worktrees removed.
     """
 
     removed: tuple[Path, ...] = ()  # worktrees swept
     stopped: tuple[AgentSession, ...] = ()  # live sessions stopped before the sweep
+    reaped: tuple[Straggler, ...] = ()  # processes stopped sessions had left running
 
 
 def remove(
@@ -57,7 +60,11 @@ def remove(
     refuses. ``force`` stops any live session first
     (:func:`chimera.commands.agent.stop` — SIGTERM and wait, never SIGKILL; a session
     that can't be stopped still refuses, before anything is touched), then discards the
-    unsaved work. ``fetch`` (the default) refreshes ``origin`` first so a branch merged
+    unsaved work. Before any worktree goes, whatever a session no harness still reports
+    left running inside it is reaped (:func:`chimera.reaper.left_behind` — SIGTERM and
+    wait, never SIGKILL), so nothing of a stopped agent outlives its worktree; a process
+    no session claims, such as a human's shell standing there, is left alone. ``fetch``
+    (the default) refreshes ``origin`` first so a branch merged
     upstream is recognised as merged. The deleted branches and the commits they pointed
     at are logged first (see ``agent-docs/logging.md``), so a force-discarded branch can
     still be recovered from the log. Under ``dry`` the same discovery and safety checks
@@ -72,9 +79,9 @@ def remove(
         for actor in sorted(goal_actors(git, worktrees_root, goal))
     }
     present = [wt for wt in worktrees.values() if wt.resolve() in registered]
-    stopped: tuple[AgentSession, ...] = ()
+    stopped: list[Stopped] = []
     if force:
-        stopped = tuple(session for worktree in present for session in stop(worktree, dry))
+        stopped = [stop(worktree, dry) for worktree in present]
     else:
         if fetch:
             fetch_origin_or_offline(git)
@@ -82,7 +89,10 @@ def remove(
             logger.bind(
                 sessions=[f'{s.name} (pid {s.pid})' for sessions in idle.values() for s in sessions]
             ).info('worktree rm: idle agents on a landed goal')
-            stopped = tuple(s for worktree in idle for s in stop(worktree, dry, idle_only=True))
+            stopped = [stop(worktree, dry, idle_only=True) for worktree in idle]
+    # under dry the stopped sessions are still live, so the sweep leaves theirs to the stop
+    swept = left_behind(*present) if present else []
+    reap(swept, dry)
     sync_refs = _sync_refs(git, goal)  # refs/chimera/synced/<goal>/* `goal sync` watermarks
     refs = tuple(branch(goal, actor) for actor in worktrees)
     removed: list[Path] = []
@@ -98,7 +108,11 @@ def remove(
         for ref in sync_refs:
             dry(git, 'update-ref', '-d', ref)
         _clear_markers(git, goal, dry)
-    return RemoveResult(tuple(removed), stopped)
+    return RemoveResult(
+        tuple(removed),
+        tuple(session for each in stopped for session in each.sessions),
+        tuple(straggler for each in stopped for straggler in each.reaped) + tuple(swept),
+    )
 
 
 def _sync_refs(git: Git, goal: str) -> tuple[str, ...]:

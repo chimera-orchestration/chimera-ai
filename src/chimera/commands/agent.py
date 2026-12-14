@@ -15,6 +15,7 @@ from chimera.archive import RECONCILED, ArchiveSession, Event, PendingLaunch, ar
 from chimera.config import NotInWorkspaceError, UserError
 from chimera.context import Scope, resolve_workspace
 from chimera.dry import Dry
+from chimera.reaper import Straggler, owned, reap
 from chimera.worktrees import SEP
 
 
@@ -50,10 +51,22 @@ def live(worktree: Path) -> list[AgentSession]:
     return [session for harness in AGENTS.values() for session in harness.live(worktree)]
 
 
+@dataclass(frozen=True)
+class Stopped:
+    """
+    What stopping a worktree's agents ended: the sessions, then what they had left running.
+    """
+
+    sessions: tuple[AgentSession, ...] = ()
+    reaped: tuple[Straggler, ...] = ()
+
+
 def stop(
     worktree: Path, dry: Dry = Dry(), timeout: float = 10.0, *, idle_only: bool = False
-) -> list[AgentSession]:
-    """Stop every live agent session in the worktree, through its own harness.
+) -> Stopped:
+    """
+    Stop every live agent session in the worktree, through its own harness, and reap
+    whatever those sessions left running.
 
     The polite kill for work that's over — a session's committed work is already on its
     branch, and anything uncommitted was the caller's to check *before* stopping. Refuses
@@ -63,9 +76,15 @@ def stop(
     that reported it (:meth:`chimera.agents.Agent.stop`) — the harness-agnostic default
     is SIGTERM-and-wait, but a harness whose sessions need their own graceful shutdown
     (claude's background jobs — see :meth:`chimera.agents.claude.Claude.stop`) overrides
-    it, so a stop actually sticks instead of being silently respawned. Under ``dry`` the
-    discovery runs but nothing is stopped. Returns the sessions that were (or would be)
-    stopped.
+    it, so a stop actually sticks instead of being silently respawned.
+
+    Stopping a session doesn't stop the commands it started: claude's background Bash
+    commands outlive ``claude stop`` (see ``agent-docs/sessions.md``). So every process a
+    stopped session's harness still claims as that session's (:func:`chimera.reaper.owned`)
+    is reaped after it, wherever it stands — SIGTERM and wait, as for the session itself,
+    never SIGKILL. A process nothing claims, such as a human's shell in the worktree, is
+    never touched. Under ``dry`` the discovery runs but nothing is stopped or reaped.
+    Returns the sessions that were (or would be) stopped and what was (or would be) reaped.
 
     ``idle_only`` is for a caller that decided to stop *because* the sessions were idle:
     the registry is asked again here, and a session that has since gone mid-turn refuses
@@ -87,7 +106,13 @@ def stop(
             )
     for harness, session in pairs:
         dry(harness.stop, session, timeout)
-    return [session for _, session in pairs]
+    sessions = tuple(session for _, session in pairs)
+    if not sessions:
+        return Stopped()
+    ids = {session.id for session in sessions}
+    found = owned(lambda owner: owner in ids, spare=[session.pid for session in sessions])
+    reap(found, dry, timeout)
+    return Stopped(sessions, tuple(found))
 
 
 def refuse_restricted(cwd: Path, spec: AgentSpec, extra: Sequence[str]) -> None:

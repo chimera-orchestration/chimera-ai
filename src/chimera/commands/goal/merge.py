@@ -11,6 +11,7 @@ from chimera.commands.worktree.rm import remove
 from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.git import Git
+from chimera.reaper import Straggler
 from chimera.worktrees import (
     HUMAN,
     Checkout,
@@ -38,6 +39,7 @@ class MergeResult:
     fastforwarded: bool  # False when base already contained the work
     landed: tuple[Checkout, ...] = ()  # plain checkouts moved off goal branches onto base
     stopped: tuple[AgentSession, ...] = ()  # agent sessions stopped before the sweep
+    reaped: tuple[Straggler, ...] = ()  # processes stopped sessions had left running
     removed: tuple[Path, ...] = ()  # worktrees swept
 
 
@@ -58,8 +60,9 @@ def merge(
     (:func:`_land`; a base with commits of its own refuses: rebase the goal first, in its
     worktree), move any plain checkout off the goal's branches onto the landed base so the
     sweep can delete them, stop live agent sessions in the goal's worktrees
-    (:func:`chimera.commands.agent.stop`), and sweep the goal's branches and worktrees
-    (``worktree rm``). The sweep runs forced — every check it would make has already been
+    (:func:`chimera.commands.agent.stop`, which reaps what they left running), and sweep the
+    goal's branches and worktrees (``worktree rm``, which first reaps anything older sessions
+    left running in them). The sweep runs forced — every check it would make has already been
     made here, in the right order around the fast-forward (and under ``dry`` the base
     hasn't really moved, so the unforced check would wrongly refuse) — which is safe
     because everything the sweep discards is, by then, contained in ``into``, and because
@@ -108,14 +111,23 @@ def merge(
     # the sweep deletes the branch it names
     sha = git.rev_parse(source if fastforwarded else base)
     landed = tuple(_release(checkout, ref, base, dry) for checkout, ref in releases)
-    stopped = tuple(session for path in worktrees for session in stop(path, dry))
+    stopped = [stop(path, dry) for path in worktrees]
     if not force:
         # again, now the agents are dead: anything written between the first check and the
         # SIGTERM landing must refuse here — the sweep below is forced, and an uncommitted
         # file it discarded would be the one loss the log couldn't recover
         _refuse_if_dirty(worktrees)
-    removed = remove(repo, worktrees_root, goal, force=True, fetch=False, dry=dry).removed
-    return MergeResult(source, base, sha, fastforwarded, landed, stopped, removed)
+    swept = remove(repo, worktrees_root, goal, force=True, fetch=False, dry=dry)
+    return MergeResult(
+        source,
+        base,
+        sha,
+        fastforwarded,
+        landed,
+        tuple(session for each in stopped for session in each.sessions),
+        tuple(straggler for each in stopped for straggler in each.reaped) + swept.reaped,
+        swept.removed,
+    )
 
 
 def source_branch(

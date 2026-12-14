@@ -85,7 +85,10 @@ Each goal's agent is a session Chimera can find again by name:
 * ``ch agent stop -g <goal>`` — stop the live session cleanly (a polite
   signal and a wait — never a hard kill; a session that won't die is
   reported for you to inspect, and a goal with no worktree is an error, so a
-  typo never reads as "nothing running").
+  typo never reads as "nothing running"). Commands the session started go
+  with it, the background ones that would otherwise outlive it included, and
+  each is named as it's reaped; a shell of your own standing in the worktree
+  is never touched.
 
 While a session is *live* in a worktree, ``start`` and ``resume`` both
 refuse, naming it — attach to a live background session through the harness's

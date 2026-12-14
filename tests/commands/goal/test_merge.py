@@ -1,8 +1,11 @@
 import os
 import subprocess
+from collections.abc import Iterator
+from dataclasses import replace as replace_field
 from datetime import datetime
 from pathlib import Path
 
+import psutil
 import pytest
 from giterator.testing import Repo
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
@@ -18,7 +21,9 @@ from chimera.config import UserError
 from chimera.dry import Dry
 from chimera.git import Git
 from chimera.worktrees import Checkout
+from chimera.reaper import Straggler
 from tests.cli import Command, action_logs
+from tests.spawn import Orphans, orphans, running
 
 
 @pytest.fixture(autouse=True)
@@ -681,3 +686,73 @@ def test_goal_merge_cli_refuses_a_diverged_base(
         ],
         return_code=1,
     )
+
+
+SESSION_ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
+
+
+@pytest.fixture
+def spawned() -> Iterator[Orphans]:
+    with orphans() as spawned:
+        yield spawned
+
+
+def _straggler(pid: int, cwd: Path) -> Straggler:
+    process = psutil.Process(pid)
+    return Straggler(
+        pid, process.create_time(), SESSION_ID, cwd.resolve(), ' '.join(process.cmdline())
+    )
+
+
+class TestReaps:
+    def test_what_the_stopped_agent_and_its_predecessors_left_running(
+        self, tmpdir: TempDir, git_repo: Repo, spawned: Orphans, replace: Replacer
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo.path)
+        worktree = worktrees / 'g@agent'
+        Repo(worktree).commit_content('work')
+        tip = _short(git_repo.path, 'g/agent')
+        worker = spawned.sleeper(worktree, session=SESSION_ID)
+        session = AgentSession(SESSION_ID, 'p@g@agent', 'idle', worktree, None, pid=worker)
+        replace.on_class(
+            Claude.live, lambda self, cwd=None: [session] if running(worker) else [], name='live'
+        )
+        watch = _straggler(spawned.sleeper(worktree, session=SESSION_ID), worktree)
+        older = '03228fbf-c344-4338-96f2-86422867f417'
+        stray = replace_field(
+            _straggler(spawned.sleeper(worktree, session=older), worktree), owner=older
+        )
+        human = spawned.spawn(['/bin/sh', '-c', 'sleep 60; true'], worktree)
+        compare(
+            merge(git_repo.path, worktrees, 'g'),
+            expected=MergeResult(
+                'g/agent',
+                'main',
+                tip,
+                True,
+                stopped=(session,),
+                reaped=(watch, stray),
+                removed=(worktree,),
+            ),
+        )
+        assert not any(running(pid) for pid in (worker, watch.pid, stray.pid))
+        assert running(human)
+
+    def test_the_cli_reports_what_it_reaped(
+        self, tmpdir: TempDir, git_repo: Repo, command: Command, spawned: Orphans
+    ) -> None:
+        tmpdir.dump('config.yaml', {'kind': 'project', 'repo': str(git_repo.path)})
+        command.run('worktree', 'add', '--goal', 'g')
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        watch = _straggler(spawned.sleeper(worktree, session=SESSION_ID), worktree)
+        tip = _short(git_repo.path, 'main')
+        result = command.run('goal', 'merge', 'g')
+        compare(
+            result.output.captured.splitlines(),
+            expected=[
+                f'main already contains g/agent ({tip})',
+                f'Reaped {watch}, left running by session 3cbdf6b8',
+                f'Removed {worktree.resolve()}',
+            ],
+        )
+        assert not running(watch.pid)

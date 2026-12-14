@@ -2,9 +2,11 @@ import os
 import signal
 import subprocess
 from collections.abc import Iterator
+from dataclasses import asdict, replace as replace_field
 from datetime import datetime
 from pathlib import Path
 
+import psutil
 import pytest
 from giterator import Git
 from giterator.testing import Repo
@@ -19,7 +21,9 @@ from chimera.commands.worktree.add import add
 from chimera.commands.worktree.rm import RemoveResult, remove
 from chimera.config import UserError
 from chimera.dry import Dry
+from chimera.reaper import Straggler
 from tests.cli import Command, action_logs
+from tests.spawn import Orphans, orphans, running
 
 
 @pytest.fixture(autouse=True)
@@ -682,3 +686,101 @@ def test_goal_finish_cli_dry_previews_stopping_an_idle_agent(
         ),
     )
     tmpdir.compare(['g@agent'], path='worktrees', recursive=False)  # nothing removed
+
+
+SESSION_ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
+
+
+@pytest.fixture
+def spawned() -> Iterator[Orphans]:
+    with orphans() as spawned:
+        yield spawned
+
+
+def _straggler(pid: int, cwd: Path) -> Straggler:
+    process = psutil.Process(pid)
+    return Straggler(
+        pid, process.create_time(), SESSION_ID, cwd.resolve(), ' '.join(process.cmdline())
+    )
+
+
+class TestSweep:
+    def test_reaps_what_a_dead_session_left_in_the_worktree(
+        self, tmpdir: TempDir, git_repo: Repo, spawned: Orphans
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        watch = _straggler(
+            spawned.sleeper(worktrees / 'g@agent', session=SESSION_ID), worktrees / 'g@agent'
+        )
+        compare(
+            remove(git_repo.path, worktrees, 'g'),
+            expected=RemoveResult((worktrees / 'g@agent',), reaped=(watch,)),
+        )
+        assert not running(watch.pid)
+        tmpdir.compare(path='worktrees', expected=())
+
+    def test_a_humans_shell_in_the_worktree_survives(
+        self, tmpdir: TempDir, git_repo: Repo, spawned: Orphans
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        human = spawned.spawn(['/bin/sh', '-c', 'sleep 60; true'], worktrees / 'g@agent')
+        compare(
+            remove(git_repo.path, worktrees, 'g'), expected=RemoveResult((worktrees / 'g@agent',))
+        )
+        assert running(human)
+
+    def test_dry_reaps_nothing(self, tmpdir: TempDir, git_repo: Repo, spawned: Orphans) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        watch = _straggler(
+            spawned.sleeper(worktrees / 'g@agent', session=SESSION_ID), worktrees / 'g@agent'
+        )
+        compare(
+            remove(git_repo.path, worktrees, 'g', dry=Dry(True)),
+            expected=RemoveResult((worktrees / 'g@agent',), reaped=(watch,)),
+        )
+        assert running(watch.pid)
+
+    def test_a_forced_stop_and_the_sweep_each_reap_their_own(
+        self, tmpdir: TempDir, git_repo: Repo, spawned: Orphans, replace: Replacer
+    ) -> None:
+        worktrees = _goal(tmpdir, git_repo)
+        worktree = worktrees / 'g@agent'
+        worker = spawned.sleeper(worktree, session=SESSION_ID)
+        session = AgentSession(SESSION_ID, 'p@g@agent', 'busy', worktree, None, pid=worker)
+        replace.on_class(
+            Claude.live, lambda self, cwd=None: [session] if running(worker) else [], name='live'
+        )
+        # a predecessor at the same address, stopped long ago, whose watch is still running
+        older = '03228fbf-c344-4338-96f2-86422867f417'
+        stale = spawned.sleeper(worktree, session=older)
+        watch = _straggler(spawned.sleeper(worktree, session=SESSION_ID), worktree)
+        stray = replace_field(_straggler(stale, worktree), owner=older)
+        compare(
+            remove(git_repo.path, worktrees, 'g', force=True),
+            expected=RemoveResult((worktree,), stopped=(session,), reaped=(watch, stray)),
+        )
+        assert not any(running(pid) for pid in (worker, watch.pid, stale))
+
+    def test_the_cli_reports_what_it_reaped(
+        self, tmpdir: TempDir, git_repo: Repo, command: Command, spawned: Orphans
+    ) -> None:
+        project = _project(tmpdir, git_repo)
+        command.run('worktree', 'add', '--goal', 'g')
+        worktree = (project / 'worktrees' / 'g@agent').resolve()
+        watch = _straggler(spawned.sleeper(worktree, session=SESSION_ID), worktree)
+        command.run('goal', 'finish', 'g', '--dry').check(
+            output=f'Would reap {watch}, left running by session 3cbdf6b8\nWould remove {worktree}',
+            logging=action_logs(
+                'goal finish',
+                WR,
+                {'goal': 'g', 'force': False, 'offline': False, 'dry': True, 'project': None},
+                middle=[
+                    {
+                        'level': 'INFO',
+                        'message': 'agent: reap',
+                        'dry': True,
+                        'stragglers': [{**asdict(watch), 'cwd': str(watch.cwd)}],
+                    }
+                ],
+            ),
+        )

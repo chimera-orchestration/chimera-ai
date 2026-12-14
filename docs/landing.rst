@@ -216,6 +216,12 @@ work is all on the base, and finish says what it stopped. A *busy* agent
 still refuses, since it may be mid-turn on follow-up work. ``--force``
 (human-only) discards unmerged work and stops agents whatever their state.
 
+Before a worktree goes, both ``goal finish`` and ``goal merge`` reap anything
+an agent session left running in it — a background command that outlived a
+stopped session, or one an older session at the same address started — and
+name each process they end. Only processes a harness session started are
+touched: a terminal of your own sitting in the worktree is left alone.
+
 Everything these commands do to a git ref is logged with full before and
 after commit hashes — see :doc:`logging` — so even a forced sweep is
 recoverable from the log.

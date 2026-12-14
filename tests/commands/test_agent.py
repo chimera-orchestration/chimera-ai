@@ -6,12 +6,14 @@ import signal
 import subprocess
 import sys
 from hashlib import sha256
-from collections.abc import Iterable
-from dataclasses import replace as replace_field
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, replace as replace_field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import psutil
+import pytest
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir, compare
 from testfixtures.popen import PopenBehaviour
 
@@ -26,6 +28,7 @@ from chimera.commands.agent import (
     Case,
     NothingToResumeError,
     Revival,
+    Stopped,
     agent,
     agents,
     fresh_start,
@@ -48,6 +51,8 @@ from chimera.context import Project, Scope
 from chimera.dry import Dry
 from chimera import session_index
 from chimera.prime import prime, replacement
+from chimera.reaper import Straggler
+from tests.spawn import Orphans, orphans, running
 from tests.cli import (
     Command,
     action_logs,
@@ -1265,7 +1270,7 @@ def test_stop_is_keyed_by_worktree_so_a_rename_cannot_hide_a_session(
     replace.on_class(Claude.live, lambda self, cwd=None: [renamed] if cwd == worktree else [])
     try:
         # stop() itself proves the kill: it waits for the pid to die and raises otherwise
-        compare(stop(worktree), expected=[renamed])
+        compare(stop(worktree), expected=Stopped((renamed,)))
     finally:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -2109,7 +2114,7 @@ def test_stop_terminates_the_live_session(tmpdir: TempDir, replace: Replacer) ->
     replace.on_class(Claude.live, lambda self, cwd=None: [session])
     try:
         with full_capture() as log:
-            compare(stop(tmpdir.path), expected=[session])
+            compare(stop(tmpdir.path), expected=Stopped((session,)))
     finally:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -2125,7 +2130,7 @@ def test_stop_handles_a_session_that_already_died(tmpdir: TempDir, replace: Repl
     proc.wait()  # reaped: the pid no longer names a process
     session = _session_with(proc.pid, tmpdir.path)
     replace.on_class(Claude.live, lambda self, cwd=None: [session])
-    compare(stop(tmpdir.path), expected=[session])
+    compare(stop(tmpdir.path), expected=Stopped((session,)))
 
 
 def test_stop_refuses_a_pidless_session(tmpdir: TempDir, replace: Replacer) -> None:
@@ -2186,13 +2191,13 @@ def test_stop_idle_only_refuses_before_signalling_any(tmpdir: TempDir, replace: 
 def test_stop_idle_only_stops_the_idle(tmpdir: TempDir, replace: Replacer) -> None:
     session = _session_with(os.getpid(), tmpdir.path)
     replace.on_class(Claude.live, lambda self, cwd=None: [session])
-    compare(stop(tmpdir.path, Dry(True), idle_only=True), expected=[session])
+    compare(stop(tmpdir.path, Dry(True), idle_only=True), expected=Stopped((session,)))
 
 
 def test_stop_dry_signals_nothing(tmpdir: TempDir, replace: Replacer) -> None:
     session = _session_with(os.getpid(), tmpdir.path)  # us: a signal would be very visible
     replace.on_class(Claude.live, lambda self, cwd=None: [session])
-    compare(stop(tmpdir.path, Dry(True)), expected=[session])
+    compare(stop(tmpdir.path, Dry(True)), expected=Stopped((session,)))
 
 
 def test_agent_stop_cli_dry(tmpdir: TempDir, replace: Replacer, command: Command) -> None:
@@ -2251,7 +2256,7 @@ def test_stop_handles_the_pid_reused_by_another_user(tmpdir: TempDir, replace: R
             raise PermissionError(1, 'Operation not permitted')
 
     replace(target=os.kill, container=os, name='kill', replacement=kill)
-    compare(stop(tmpdir.path), expected=[session])
+    compare(stop(tmpdir.path), expected=Stopped((session,)))
 
 
 def test_stop_refuses_a_pid_the_kernel_has_since_reused(tmpdir: TempDir, replace: Replacer) -> None:
@@ -2533,3 +2538,98 @@ class TestRefuseOccupied:
         # nothing can occupy a directory that isn't there; the launch says the definite
         # thing, and the registry is never asked
         refuse_occupied(tmpdir.path / 'ghost')
+
+
+STOPPED_ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
+
+
+@pytest.fixture
+def spawned() -> Iterator[Orphans]:
+    with orphans() as spawned:
+        yield spawned
+
+
+def _reaped(pid: int, cwd: Path) -> Straggler:
+    process = psutil.Process(pid)
+    return Straggler(
+        pid, process.create_time(), STOPPED_ID, cwd.resolve(), ' '.join(process.cmdline())
+    )
+
+
+class TestStopReaps:
+    def test_what_the_session_left_running_goes_with_it(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        # the stand-in for claude's worker holds the session's task files open, as the real
+        # one does: it is stopped as the session, never reaped as one of its commands
+        worker = spawned.sleeper(tmpdir.path, session=STOPPED_ID)
+        session = AgentSession(STOPPED_ID, 'p@g@agent', 'idle', tmpdir.path, None, pid=worker)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session])
+        elsewhere = tmpdir.makedir('elsewhere')  # a command may cd anywhere: still the session's
+        watch, wandered = (
+            spawned.sleeper(tmpdir.path, session=STOPPED_ID),
+            spawned.sleeper(elsewhere, session=STOPPED_ID),
+        )
+        expected = Stopped((session,), (_reaped(watch, tmpdir.path), _reaped(wandered, elsewhere)))
+        compare(stop(tmpdir.path, timeout=5), expected=expected)
+        assert not any(running(pid) for pid in (worker, watch, wandered))
+
+    def test_a_humans_shell_in_the_worktree_survives(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        worker = spawned.sleeper(tmpdir.path, session=STOPPED_ID)
+        session = AgentSession(STOPPED_ID, 'p@g@agent', 'idle', tmpdir.path, None, pid=worker)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session])
+        human = spawned.spawn(['/bin/sh', '-c', 'sleep 60; true'], tmpdir.path)
+        compare(stop(tmpdir.path, timeout=5), expected=Stopped((session,)))
+        assert running(human)
+
+    def test_another_sessions_work_survives(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer
+    ) -> None:
+        worker = spawned.sleeper(tmpdir.path, session=STOPPED_ID)
+        session = AgentSession(STOPPED_ID, 'p@g@agent', 'idle', tmpdir.path, None, pid=worker)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session])
+        theirs = spawned.sleeper(tmpdir.path, session='03228fbf-c344-4338-96f2-86422867f417')
+        compare(stop(tmpdir.path, timeout=5), expected=Stopped((session,)))
+        assert running(theirs)
+
+    def test_dry_reaps_nothing(self, tmpdir: TempDir, spawned: Orphans, replace: Replacer) -> None:
+        worker = spawned.sleeper(tmpdir.path, session=STOPPED_ID)
+        session = AgentSession(STOPPED_ID, 'p@g@agent', 'idle', tmpdir.path, None, pid=worker)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session])
+        watch = spawned.sleeper(tmpdir.path, session=STOPPED_ID)
+        compare(
+            stop(tmpdir.path, Dry(True)),
+            expected=Stopped((session,), (_reaped(watch, tmpdir.path),)),
+        )
+        assert running(worker)
+        assert running(watch)
+
+    def test_the_cli_reports_what_it_reaped(
+        self, tmpdir: TempDir, spawned: Orphans, replace: Replacer, command: Command
+    ) -> None:
+        _project_with_worktree(tmpdir)
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        session = AgentSession(STOPPED_ID, 'myproject@g@agent', 'idle', worktree, None, pid=4242)
+        replace.on_class(Claude.live, lambda self, cwd=None: [session])
+        watch = _reaped(spawned.sleeper(worktree, session=STOPPED_ID), worktree)
+        command.run('agent', 'stop', '-g', 'g', '--dry').check(
+            output=(
+                'Would stop myproject@g@agent (pid 4242)\n'
+                f'Would reap {watch}, left running by session 3cbdf6b8'
+            ),
+            logging=action_logs(
+                'agent stop',
+                'chimera.commands.agent.stop',
+                {'goal': 'g', 'actor': None, 'dry': True, 'project': None},
+                middle=[
+                    {
+                        'level': 'INFO',
+                        'message': 'agent: reap',
+                        'dry': True,
+                        'stragglers': [{**asdict(watch), 'cwd': str(watch.cwd)}],
+                    }
+                ],
+            ),
+        )
