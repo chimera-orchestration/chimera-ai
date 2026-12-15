@@ -285,6 +285,15 @@ haiku sessions in a scratch directory:
   26 Nov–9 Dec, each a Monitor-style mail-polling loop (`while [ -z "$(ls <inbox>)" ];
   do sleep 20; done`), two in goal worktrees, none carrying a marker psutil could read.
 
+**On Linux** (Ubuntu 24.04 container, psutil 7.2.2, 2026-12-15; no claude, so the process
+table only): the same, except that a `/bin` binary's environment *is* readable, so the env
+marker answers for a wrapper and its `sleep` and the task file is a second witness, not the
+only one. A deleted cwd still reports the old path (psutil strips the kernel's
+` (deleted)`), an unlinked task file is still dropped from `open_files()`, and with no
+subreaper an orphan still goes to pid 1. A pid 1 that never reaps (a container run without
+`--init`) leaves a killed orphan a zombie, which is why the reaper and the tests' `running`
+count a zombie as exited.
+
 The two orphaned `ch msg watch` processes behind this (14 Dec, cwds in the
 `unicode-error` and `resume-lost-fallback` worktrees, ten days old) fit the stop path:
 both agents had been stopped, and each watch was a background command.

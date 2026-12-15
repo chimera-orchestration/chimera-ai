@@ -35,6 +35,7 @@ one looked new:
 | 2026-12-01 | the host's **`checkout.workers`** — `Git.worktree_add` only chooses a worker count when the user has none, so its test failed under a bare `pytest` on a box that sets one (or injects it via `GIT_CONFIG_COUNT`, which `happy.sh` never pinned). Found in review, not CI | `_no_host_git_config` |
 | 2026-12-04 | whether **agentsview is installed** — `ch agent resume` probes it when every transcript is gone, and this box has it while CI never will | decided absent in `_no_host_lookups` in the commit that introduced the probe, before it could decide anything |
 | 2026-12-14 | the host's **process table** — the reaper scans every process and reaps what a dead session's markers claim, and the suite runs inside claude beside agents carrying exactly those markers. Decided in the commit that introduced the scan | `_no_host_processes` |
+| 2026-12-15 | the host's **scheduler**, for coverage — `Orphans.wrapped` polled for its child and slept only when the child was slow to appear: on macOS it was, on CI's Linux never, so `main` missed 100% by one line. `_no_host_processes`'s skip of an unreadable process was likewise reached only on a host running other users' processes | waits go through `tests.spawn.until`, whose sleep its own test covers; the guard's skip has a test |
 
 The table is the point, and it is append-only: a new instance goes in a **new row here**,
 never in a fresh paragraph elsewhere. Four write-ups in four corners is what let the class
@@ -42,6 +43,9 @@ stay invisible while every individual instance was understood perfectly well.
 
 The test to apply while writing one: **would this answer differently on a machine with
 nothing installed and nobody logged in?** If yes, the test must supply the answer itself.
+Coverage is an outcome too: a line reached only when the host is slow, or busy with other
+users' processes, is the machine deciding it. Wait with `tests.spawn.until`, never a
+hand-rolled poll.
 
 **A new host dependency earns a positional guard in `tests/conftest.py`, never a stub in the
 one test file that noticed.** That last row is how the third instance got through: the
@@ -72,9 +76,10 @@ conftest cannot be walked past; a local stub protects only its own file.
   spawns — a suite run under `git bisect run` or an alias), so a bare `pytest` is as blind to the machine's git config as
   `happy.sh` (which still pins the first two, for anything that runs before a fixture can).
 
-**Not guarded, and so still live hazards**: `Path.home()` and anything read out of it, and
-the network. Both are neutralised by hand in the doctor tests and nowhere else — which is
-precisely the shape the row above describes, recorded here rather than presumed safe.
+**Not guarded, and so still live hazards**: `Path.home()` and anything read out of it,
+the network, and the binaries a docs console example runs (`sqlite3` in
+`docs/collaboration.rst`: ubuntu-latest ships it, a bare Linux image doesn't). The first
+two are neutralised by hand in the doctor tests and nowhere else — which is precisely the shape the row above describes, recorded here rather than presumed safe.
 
 ## Bugs and regressions: the test comes first
 
