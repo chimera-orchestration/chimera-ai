@@ -169,8 +169,13 @@ class Agent(ABC):
         model: str | None = None,
         context: Path | None = None,
         memory: Path | None = None,
+        opening: str | None = None,
     ) -> str | None:
         """Launch a new session named ``name`` in ``cwd``; background when ``prompt`` is given.
+
+        ``opening`` is a first turn for a session that stays in the foreground — what a
+        replacement is started on when the caller gave it nothing to do. One or the other,
+        never both: a prompt already is the first turn.
 
         Returns the session's **native id** — the full, resumable form — or ``None`` when
         the harness can't be made to say. Chimera never guesses one: an id it cannot

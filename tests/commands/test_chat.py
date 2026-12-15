@@ -16,7 +16,7 @@ from chimera.commands.chat import ChatAlreadyLiveError, GoalHasAgentError, chat,
 from chimera.config import ProjectConfig, UserError
 from chimera.context import Project, Scope
 from chimera.dry import Dry
-from chimera.prime import prime, replacement
+from chimera.prime import REPLACEMENT_OPENING, prime, replacement
 from tests.cli import (
     Command,
     action_logs,
@@ -165,6 +165,38 @@ class TestChat:
                         '@@captain',
                         *memory_args(ws, '@@captain'),
                         'pick up',
+                    ],
+                    ws,
+                )
+            ],
+        )
+        with Archive.open(ws / 'state' / 'archive.db') as store:
+            claim = store.claim_launch('claude', ws, now=datetime.now(timezone.utc))
+        assert claim is not None
+        compare(claim.address, expected='@@captain')
+
+    def test_a_replacement_chat_given_no_prompt_opens_on_the_default(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        tmpdir.dump('lycia/config.yaml', {'kind': 'workspace'})
+        replace.in_environ('CHIMERA_WORKSPACE', str(tmpdir / 'lycia'))
+        ws = tmpdir.path / 'lycia'
+        lost = _lost_chat(ws, str(Captain()))
+        calls = _stub(replace)
+        revival = Revival(Case.LOST, 'the transcript of uuid-pruned is gone', lost=(lost,))
+        chat(ws, str(Captain()), resume=True, revival=revival)
+        compare(
+            calls,
+            expected=[
+                (
+                    [
+                        'claude',
+                        '--session-id',
+                        SESSION_ID,
+                        '--name',
+                        '@@captain',
+                        *memory_args(ws, '@@captain'),
+                        REPLACEMENT_OPENING,
                     ],
                     ws,
                 )
@@ -611,7 +643,7 @@ def test_chat_cli_resume_fresh_previews_a_briefed_manager(
                 'harness: claude',
                 'address: proj@@manager',
                 f'memory: {ws / "state" / "memory" / "proj@@manager"}',
-                'prompt: (interactive)',
+                f'prompt: (default) {REPLACEMENT_OPENING}',
                 *sources_lines(context_sources(ws, 'manager', pinned=project)),
                 f'context: {context}',
                 '---',

@@ -35,6 +35,7 @@ from chimera.commands.agent import (
     in_goal,
     live,
     occupants,
+    opening,
     reconcile,
     refuse_occupied,
     resume,
@@ -52,7 +53,7 @@ from chimera.config import ProjectConfig, UserError
 from chimera.context import Project, Scope
 from chimera.dry import Dry
 from chimera import session_index
-from chimera.prime import prime, replacement
+from chimera.prime import REPLACEMENT_OPENING, prime, replacement
 from chimera.reaper import Straggler
 from tests.spawn import Orphans, orphans, running
 from tests.cli import (
@@ -1176,6 +1177,26 @@ def _resume_params(
     }
 
 
+class TestOpening:
+    def test_a_replacement_given_no_prompt_opens_on_the_default(self) -> None:
+        revival = Revival(Case.RECOVER, 'gone', lost=(cast(ArchiveSession, object()),))
+        compare(opening(revival, None), expected=REPLACEMENT_OPENING)
+
+    def test_a_prompt_is_never_displaced(self) -> None:
+        revival = Revival(Case.LOST, 'gone', lost=(cast(ArchiveSession, object()),))
+        assert opening(revival, 'carry on') is None
+
+    def test_a_revival_continues_where_it_left_off(self) -> None:
+        revival = Revival(Case.RESUME, 'still there', id='uuid-1234')
+        assert opening(revival, None) is None
+
+    def test_a_fresh_start_replacing_nothing_has_nothing_to_recover(self) -> None:
+        assert opening(Revival(Case.UNSEEN, 'no session recorded'), None) is None
+
+    def test_a_plain_launch_has_no_revival(self) -> None:
+        assert opening(None, None) is None
+
+
 class TestResumeCases:
     # resume picks its behaviour by the state of what it would revive: live (refused, as
     # ever), resumable, recoverable from the session index, or lost beyond it
@@ -1253,12 +1274,53 @@ class TestResumeCases:
                 'harness: claude',
                 'address: proj@g@agent',
                 f'memory: {ws / "state" / "memory" / "proj@g@agent"}',
-                'prompt: (interactive)',
+                f'prompt: (default) {REPLACEMENT_OPENING}',
                 *sources_lines(context_sources(ws, 'agent', pinned=(ws / 'proj').resolve()))[:3],
             ],
         )
         assert run.output.captured.strip().endswith(f'{context}\n---\n{text}')
         compare(calls, expected=[])  # nothing launched
+
+    def test_a_recoverable_replacement_given_no_prompt_opens_on_the_default(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        # bare, the replacement sat empty: its brief is in the system prompt, which nothing
+        # acts on until a turn starts — so it opens on one, and stays interactive
+        ws, lost = _lost_in_workspace(tmpdir, replace)
+        calls = _index_holds(replace, _FIRST, _SECOND)
+        _, context = _replacement_context(ws, lost, frozenset({_FIRST, _SECOND}))
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        run = command.run('agent', 'resume', '-g', 'g')
+        compare(
+            run.output.captured.strip(),
+            expected=(
+                f'Started a fresh agent in {worktree}: the transcripts of {_FIRST}, {_SECOND}'
+                f' are gone, but agentsview holds {_FIRST}, {_SECOND}'
+            ),
+        )
+        compare(
+            calls,
+            expected=[
+                (
+                    [
+                        'claude',
+                        '--session-id',
+                        SESSION_ID,
+                        '--name',
+                        'proj@g@agent',
+                        '--append-system-prompt-file',
+                        str(context),
+                        *memory_args(ws, 'proj@g@agent'),
+                        REPLACEMENT_OPENING,
+                    ],
+                    worktree,
+                )
+            ],
+        )
+        with Archive.open(ws / 'state' / 'archive.db') as store:
+            claim = store.claim_launch('claude', worktree, now=datetime.now(timezone.utc))
+        assert claim is not None
+        compare(claim.address, expected='proj@g@agent')
 
     def test_lost_beyond_the_index_refuses(
         self, tmpdir: TempDir, replace: Replacer, command: Command
@@ -1347,6 +1409,34 @@ class TestResumeCases:
                         str(context),
                         *memory_args(ws, 'proj@g@agent'),
                         'start over',
+                    ],
+                    worktree,
+                )
+            ],
+        )
+
+    def test_fresh_with_no_prompt_opens_on_the_default_too(
+        self, tmpdir: TempDir, replace: Replacer, command: Command
+    ) -> None:
+        ws, lost = _lost_in_workspace(tmpdir, replace)
+        calls = _stub(replace)
+        _, context = _replacement_context(ws, lost, frozenset())
+        worktree = Path.cwd() / 'worktrees' / 'g@agent'
+        command.run('agent', 'resume', '-g', 'g', '--fresh')
+        compare(
+            calls,
+            expected=[
+                (
+                    [
+                        'claude',
+                        '--session-id',
+                        SESSION_ID,
+                        '--name',
+                        'proj@g@agent',
+                        '--append-system-prompt-file',
+                        str(context),
+                        *memory_args(ws, 'proj@g@agent'),
+                        REPLACEMENT_OPENING,
                     ],
                     worktree,
                 )

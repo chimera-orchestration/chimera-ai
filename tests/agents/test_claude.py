@@ -1346,6 +1346,49 @@ def test_a_background_start_cannot_name_its_session(tmpdir: TempDir, replace: Re
     assert '--session-id' not in Popen.all_calls[0].args[0]
 
 
+class TestOpening:
+    # a first turn for a session that stays in the foreground: claude's positional prompt,
+    # without the --bg a prompt otherwise brings
+
+    def test_rides_as_the_positional_prompt_of_a_foreground_session(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        Popen = _launched(replace)
+        supplied = Claude().start(tmpdir.makedir('wt'), 'n', opening='look around')
+        assert supplied is not None  # still foreground, so still named up front
+        compare(
+            Popen.all_calls[0].args[0],
+            expected=['claude', '--session-id', supplied, '--name', 'n', 'look around'],
+        )
+
+    def test_follows_the_passthrough_like_a_background_prompt(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        Popen = _launched(replace)
+        supplied = Claude().start(
+            tmpdir.makedir('wt'), 'n', extra=['--verbose'], dangerous=True, opening='look around'
+        )
+        compare(
+            Popen.all_calls[0].args[0],
+            expected=[
+                'claude',
+                '--session-id',
+                str(supplied),
+                '--name',
+                'n',
+                '--verbose',
+                '--allow-dangerously-skip-permissions',
+                'look around',
+            ],
+        )
+
+    def test_refuses_beside_a_prompt(self, tmpdir: TempDir, replace: Replacer) -> None:
+        Popen = _launched(replace)
+        with ShouldRaise(ValueError('a session takes a prompt or an opening, not both')):
+            Claude().start(tmpdir.makedir('wt'), 'n', 'do it', opening='look around')
+        compare(Popen.all_calls, expected=[])
+
+
 ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
 OTHER = '03228fbf-c344-4338-96f2-86422867f417'
 

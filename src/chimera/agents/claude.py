@@ -287,6 +287,7 @@ class Claude(Agent):
         model: str | None = None,
         context: Path | None = None,
         memory: Path | None = None,
+        opening: str | None = None,
     ) -> str | None:
         """Run a claude session named ``name``, with cwd set to ``cwd``.
 
@@ -304,10 +305,15 @@ class Claude(Agent):
         SessionStart hook. Never the short form: it isn't resumable.
 
         ``memory`` rides as an ``autoMemoryDirectory`` setting (see :data:`MEMORY_SETTING`).
+        ``opening`` is claude's positional prompt *without* ``--bg``: documented as an
+        interactive session's first message (``claude "query"``), so the session starts
+        working in the foreground and keeps its supplied id.
         """
+        if prompt is not None and opening is not None:
+            raise ValueError('a session takes a prompt or an opening, not both')
         supplied = None if prompt is not None else str(uuid4())
         lead = ['--name', name] if supplied is None else ['--session-id', supplied, '--name', name]
-        args = _session_args(lead, prompt, extra, dangerous, model, context, memory)
+        args = _session_args(lead, prompt, extra, dangerous, model, context, memory, opening)
         self._launch(cwd, args)
         return supplied
 
@@ -819,9 +825,12 @@ def _session_args(
     model: str | None = None,
     context: Path | None = None,
     memory: Path | None = None,
+    opening: str | None = None,
 ) -> list[str]:
     """
     The claude argv tail: ``--bg`` when backgrounding, the lead, settings, passthrough, then prompt.
+
+    ``opening`` takes the prompt's place in a foreground session (see :meth:`Claude.start`).
 
     The model/context lead is :func:`_lead_args`; the seat memory settings token that
     precedes the passthrough is :func:`_settings_args`.
@@ -838,7 +847,7 @@ def _session_args(
     allow = (ALLOW_BYPASS,) if dangerous and not _BYPASS_FLAGS.intersection(extra) else ()
     if prompt is not None:
         return ['--bg', *lead, *extra, *allow, prompt]
-    return [*lead, *extra, *allow]
+    return [*lead, *extra, *allow, *([] if opening is None else [opening])]
 
 
 def _passes(extra: Sequence[str], flag: str) -> bool:

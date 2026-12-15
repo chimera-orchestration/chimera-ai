@@ -7,6 +7,7 @@ from chimera.addresses import Manager
 from chimera.agents.registry import AgentSpec
 from chimera.commands.agent import (
     Revival,
+    opening,
     record_launch,
     refuse_restricted,
     resume_target,
@@ -83,7 +84,8 @@ def chat(
     A resume does what ``revival`` says, resolving it through the archive when the caller
     hasn't — the caller rendering the context must, since a revival that replaces lost
     sessions wants their brief in it. Replacing launches a new chat instead, recording the
-    launch so it claims the address.
+    launch so it claims the address, and opening on a first turn of its own when given no
+    ``prompt`` (``commands.agent.opening``).
     """
     refuse_restricted(cwd, spec, extra)
     live = any(session.name == name for session in spec.agent.live())
@@ -120,6 +122,7 @@ def chat(
             model=spec.model,
             context=context,
             memory=memory,
+            opening=opening(revival, prompt),
         )
     if live:
         logger.bind(session=name).warning('chat: already live')

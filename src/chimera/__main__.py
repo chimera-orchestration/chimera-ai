@@ -35,6 +35,7 @@ from chimera.commands.agent import (
     occupants,
     reconcile,
     resume_target,
+    opening as _opening,
     scope_line,
     scoped,
     seat_memories,
@@ -567,6 +568,7 @@ def _dry_preview(
     sources: tuple[Source, ...] = (),
     target: str | None = None,
     out: Path | None = None,
+    opening: str | None = None,
 ) -> None:
     """What a --dry launch would do: the address it records, agent, prompt, passthrough, context.
 
@@ -581,6 +583,8 @@ def _dry_preview(
     preview exists to reveal: a directive in the wrong place, or a layer with nothing in
     it. ``target``/``out`` are errand's extra axes — the project dispatched into and where
     the report would land (stdout when ``out`` is None); the other launchers leave them off.
+    ``opening`` is the first turn a replacement would open on, marked as the default so it
+    never reads as the caller's own prompt (``commands.agent.opening``).
     """
     if target is not None:
         typer.echo(f'target: {target}')
@@ -596,7 +600,12 @@ def _dry_preview(
         typer.echo('memory: (displaced by passthrough --settings)')
     else:
         typer.echo(f'memory: {memory}')
-    typer.echo(f'prompt: {prompt}' if prompt is not None else 'prompt: (interactive)')
+    if prompt is not None:
+        typer.echo(f'prompt: {prompt}')
+    elif opening is not None:
+        typer.echo(f'prompt: (default) {opening}')
+    else:
+        typer.echo('prompt: (interactive)')
     if extra:
         typer.echo(f'passthrough: {" ".join(extra)}')
     if sources:
@@ -1156,6 +1165,7 @@ def chat(
             name,
             cwd=cwd,
             sources=rendered.sources,
+            opening=_opening(revival, prompt),
         )
 
 
@@ -1869,6 +1879,7 @@ def agent_resume(
             name,
             cwd=worktree,
             sources=sources,
+            opening=_opening(revival, prompt),
         )
 
 

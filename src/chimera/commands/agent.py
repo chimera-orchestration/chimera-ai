@@ -18,6 +18,7 @@ from chimera.archive import RECONCILED, ArchiveSession, Event, PendingLaunch, ar
 from chimera.config import NotInWorkspaceError, UserError
 from chimera.context import Scope, resolve_workspace
 from chimera.dry import Dry
+from chimera.prime import REPLACEMENT_OPENING
 from chimera.reaper import Straggler, owned, reap
 from chimera.worktrees import SEP
 
@@ -364,11 +365,13 @@ def agent(
     spec: AgentSpec = AgentSpec(),
     context: Path | None = None,
     dry: Dry = Dry(),
+    opening: str | None = None,
 ) -> None:
     """
     Launch ``spec``'s agent session named ``name`` in the worktree (see ``Agent.start``).
 
     The seat's memory dir (:func:`seat_memory`) rides along, keyed by ``name`` — the address.
+    ``opening`` is a foreground session's first turn (see :func:`opening`).
     """
     refuse_restricted(worktree, spec, extra)
     refuse_occupied(worktree, dry)
@@ -383,6 +386,7 @@ def agent(
         model=spec.model,
         context=context,
         memory=seat_memory(worktree, name),
+        opening=opening,
     )
 
 
@@ -478,6 +482,20 @@ class Revival:
         Whether this starts a new session rather than reviving one.
         """
         return self.id is None
+
+
+def opening(revival: Revival | None, prompt: str | None) -> str | None:
+    """
+    The first turn a launch opens on when its caller gave it none: a replacement's only.
+
+    A replacement's brief sits in its system prompt, which nothing acts on until a turn
+    starts, so a bare one sat empty (:data:`chimera.prime.REPLACEMENT_OPENING`). A revival
+    has a conversation to continue, and a fresh start replacing nothing has nothing to
+    recover — both open as the caller asked, as does any launch given a ``prompt``.
+    """
+    if prompt is not None or revival is None or not revival.fresh or not revival.lost:
+        return None
+    return REPLACEMENT_OPENING
 
 
 def _gone(lost: Sequence[ArchiveSession]) -> str:
@@ -612,10 +630,12 @@ def resume(
     revive, so it launches exactly as :func:`agent` does — launch recorded, so the
     replacement's own start hook claims the address and its mail. ``context`` then carries
     the replacement's brief (``chimera.prime.replacement``), and ``prompt``, if any, is
-    delivered after it as the first turn.
+    delivered after it as the first turn — else the replacement opens on one of its own,
+    staying in the foreground (:func:`opening`).
     """
     if revival.id is None:
-        agent(worktree, name, prompt, extra, dangerous, spec, context, dry)
+        first = opening(revival, prompt)
+        agent(worktree, name, prompt, extra, dangerous, spec, context, dry, first)
         return
     refuse_restricted(worktree, spec, extra)
     refuse_occupied(worktree, dry)

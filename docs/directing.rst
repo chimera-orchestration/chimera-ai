@@ -77,7 +77,11 @@ Each goal's agent is a session Chimera can find again by name:
   address instead and ``ch`` says so: its context lists the sessions it
   replaces with their start and end times, points it at the index to read them
   back, and asks it to leave a summary in the project's ``knowledge/``. Any
-  prompt you passed follows that context. When nothing holds them — or no
+  prompt you passed follows that context; without one, the session still opens
+  in your terminal but starts on a short default prompt asking it to recover
+  that history, write the summary and tell you what it found, changing nothing
+  else until you reply. ``--dry`` shows it as ``prompt: (default) …``. When
+  nothing holds them — or no
   session was ever recorded — it refuses and says why; pass ``--fresh`` to
   start a replacement anyway, told to work from git and the goal's branches.
   ``--dry`` names the case it found. ``ch session show`` marks a pruned

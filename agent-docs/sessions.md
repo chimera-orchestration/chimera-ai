@@ -198,6 +198,18 @@ pick a winner among them.
   start hook like any other) whose context appends a brief (`chimera.prime.replacement`):
   the lost sessions oldest first by id with their archived start/end, where to read them
   back (or re-derive from git), and a summary to leave in `knowledge/`.
+- **A replacement given no prompt opens on a default first turn**
+  (`chimera.prime.REPLACEMENT_OPENING`: recover, summarise, report, change nothing else
+  until the user replies; `commands.agent.opening` decides). Observed 2026-12-15
+  (`rename-identity`, case `recover`): launched bare, the brief sat in the system prompt
+  with no turn to act on it, and the user saw an empty session, as if nothing had happened.
+  The opening rides claude's positional prompt *without* `--bg` — documented as an
+  interactive session's first message (`claude "query"`; usage `claude [options]
+  [command] [prompt]` on 2.1.347) — so the launch stays a foreground cold start: uuid
+  supplied by `--session-id`, launch recorded and claimed as before (the claim is by cwd
+  and never reads the prompt). `--dry` prints it as `prompt: (default) …`. A caller's
+  own prompt replaces it (and backgrounds the launch, as ever); a revival, and a fresh
+  start replacing nothing, get none.
 - The index is asked by `chimera.session_index.indexed` — agentsview today, and nothing
   else knows that. A **soft probe**: never imported, nothing in `pyproject.toml`;
   `agentsview` is looked for on the PATH and asked `session get <id> --json` with a 5s
@@ -489,7 +501,7 @@ lives *inside* `Claude` and appears nowhere in the interface:
 
 | chimera asks | meaning | how `Claude` answers it |
 |---|---|---|
-| `start(…) -> native id \| None` | launch a session and tell me its id, if you can | foreground: mints a uuid and passes `--session-id`; `--bg` refuses that flag, so it answers `None` and the hook binds the id |
+| `start(…) -> native id \| None` | launch a session and tell me its id, if you can; `opening` is a first turn that keeps it in the foreground | foreground: mints a uuid and passes `--session-id`, an `opening` as the positional prompt; `--bg` refuses that flag, so it answers `None` and the hook binds the id |
 | `session_id_from_env()` | am I running inside one of your sessions — which? | `CLAUDE_CODE_SESSION_ID` |
 | `identity(payload, env)` | which session does this start event name? | the transcript stem, cross-checked against the payload id, `$CLAUDE_CODE_SESSION_ID` and `$CLAUDE_ENV_FILE`'s directory |
 | `addressable(payload, env)` | may this session hold an address? | no `agent_type`, entrypoint ≠ `sdk-cli` |

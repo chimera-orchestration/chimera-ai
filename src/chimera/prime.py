@@ -145,6 +145,19 @@ so they cannot be resumed and you start without their conversation. Oldest first
 Then write a short summary of what was decided and what was left open into
 `{knowledge}`, so the next replacement does not have to do this again."""
 
+REPLACEMENT_OPENING = (
+    "You are a replacement for this seat's earlier sessions. Recover their history as your "
+    "context explains, write the summary it asks for, then say what you found and what you'd "
+    'do next. Change nothing else until the user replies.'
+)
+"""
+The first turn a replacement gets when its caller gave it none.
+
+The brief rides the system prompt, which nothing acts on until a turn starts: an
+interactive replacement launched bare sat empty, and read as nothing having happened
+(observed 2026-12-15, ``ch agent resume -g rename-identity``).
+"""
+
 REDERIVE: dict[str, str] = {
     ROLE_CAPTAIN: 'git and the workspace itself: its projects, their goals and branches, '
     'and any open PRs',
