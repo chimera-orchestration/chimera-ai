@@ -217,16 +217,28 @@ class Comms:
         same message re-injecting into its every prompt.
         """
         self.drain(address)
-        ledger = self._root / address / 'seen' / session
-        seen = set(ledger.read_text().split()) if ledger.exists() else set()
+        seen = self.seen(address, session)
         fresh = [m for m in self._collect(address, ('cur',)) if m.id not in seen]
         if fresh:
+            ledger = self._ledger(address, session)
             ledger.parent.mkdir(parents=True, exist_ok=True)
             with ledger.open('a') as file:
                 file.writelines(f'{message.id}\n' for message in fresh)
             for message in fresh:
                 log_action('deliver', message, session=session)
         return fresh
+
+    def seen(self, address: str, session: str) -> set[str]:
+        """
+        The ids of ``address``'s messages that :meth:`deliver` has shown ``session``.
+
+        Unlogged, like :meth:`inbox`: ``ch msg wait`` reads it on every poll.
+        """
+        ledger = self._ledger(address, session)
+        return set(ledger.read_text().split()) if ledger.exists() else set()
+
+    def _ledger(self, address: str, session: str) -> Path:
+        return self._root / address / 'seen' / session
 
     def dispose(self, address: str, message_id: str) -> None:
         """Retire a message (``new/`` or ``cur/`` → ``done/``). No-op if already disposed.

@@ -118,6 +118,7 @@ from chimera.context import (
 from chimera.completions import completing
 from chimera.dry import Dry
 from chimera.help import command_index, render_json, render_text
+from chimera.identity import current_session
 from chimera.prime import prime as _prime
 from chimera.prime import replacement
 from chimera.prime import resolve_role
@@ -1995,21 +1996,22 @@ def msg_drain(
 @msg_app.command(
     'wait',
     cls=LoggingCommand,
-    help='Block until undelivered mail arrives, print a line per message, exit 0 — run once '
-    f'as a background shell, which costs no model turns while waiting (exit {_MSG_WAIT_TIMED_OUT} on '
-    '--timeout).',
+    help='Block until mail this session has not been shown arrives, deliver it as a line per '
+    'message, exit 0 — run once as a background shell, which costs no model turns while '
+    f'waiting (exit {_MSG_WAIT_TIMED_OUT} on --timeout).',
 )
 @logs(_msg_wait)
 def msg_wait(
     address: Annotated[
-        str | None, typer.Argument(help='Whose inbox (default: inferred from cwd)')
+        str | None,
+        typer.Argument(help="Whose inbox (default: the session's own, else inferred from cwd)"),
     ] = None,
     ignore_waiting: Annotated[
         bool,
         typer.Option(
             '--ignore-waiting',
-            help='Do not wake on undelivered mail already waiting at start (default: wake on it, '
-            'so mail landing mid-turn is never stranded; delivered mail never wakes)',
+            help='Do not wake on mail already waiting at start (default: wake on it, so mail '
+            'landing mid-turn is never stranded; mail already shown never wakes)',
         ),
     ] = False,
     interval: Annotated[
@@ -2022,10 +2024,13 @@ def msg_wait(
         ),
     ] = None,
 ) -> None:
-    who = address if address is not None else seat(Path.cwd())
+    cwd = Path.cwd()
+    own = current_session(cwd)  # its own mailbox and ledger, never just where it stands
+    who = address or (own.address if own is not None and own.address else seat(cwd))
     claimed = _msg_wait(
-        resolve_workspace(Path.cwd()),
+        resolve_workspace(cwd),
         who,
+        session=own.native_id if own is not None else None,
         ignore_waiting=ignore_waiting,
         interval=interval,
         timeout=timeout,

@@ -128,16 +128,16 @@ Waiting for mail
 ----------------
 
 Delivery needs a turn, and an idle session takes none, so a session waits
-for mail with ``ch msg wait``. It blocks without output until mail that
-hasn't been delivered yet reaches the address, then claims it, prints one
-line per message and exits 0:
+for mail with ``ch msg wait``. It blocks without output until mail arrives
+that the session hasn't been shown yet, then delivers it, printing one line
+per message, body included, and exits 0:
 
 .. code-block:: console
 
     $ ch msg send demo@add-greeting@agent "Merged" "main is at your commit now."
     Sent 20260712T091530412907-5b2e7c19 to demo@add-greeting@agent
     $ ch msg wait demo@add-greeting@agent
-    20260712T091530412907-5b2e7c19  @@captain → demo@add-greeting@agent  [message] Merged
+    20260712T091530412907-5b2e7c19  @@captain → demo@add-greeting@agent  [message] Merged: main is at your commit now.
 
 A session runs it once as a background shell command, which costs no model
 turns while it waits; the shell exiting is what starts the session's next
@@ -145,12 +145,15 @@ turn. It then handles and acks the mail, and runs ``ch msg wait`` again.
 Waiting under a harness monitor, or waking on a timer, spends a turn every
 time it fires whether or not mail came, so a session should never do either.
 
-Mail that was undelivered when the wait started wakes it at once, so mail
-that landed while the session was busy is never left waiting. Mail already
-delivered, and so already shown to the session, never wakes it, even if
-it's still unacked. ``--ignore-waiting`` also skips undelivered mail present
-at the start, for a session that has just read its inbox without claiming
-it. ``--timeout <seconds>`` gives up and exits 124. A wait also stops if the
+Run inside a session, it waits on that session's own address wherever the
+session happens to stand, and it counts as shown exactly what the delivery
+hook has shown that session. Mail that landed while the session was busy
+wakes it at once, so it is never left waiting; mail the session has already
+been shown never wakes it, even while it's still unacked. Run by hand, with
+no session behind it, it waits on your seat's address and wakes on mail
+nobody has received yet. ``--ignore-waiting`` skips whatever is waiting at
+the start, for a session that has just read its inbox with ``ch msg inbox``.
+``--timeout <seconds>`` gives up and exits 124. A wait also stops if the
 session that started it goes away, so it never outlives that session.
 
 Installing the hooks

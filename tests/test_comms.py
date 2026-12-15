@@ -205,6 +205,15 @@ def test_deliver_is_empty_for_an_unused_address(tmpdir: TempDir) -> None:
     assert Comms(tmpdir.path).deliver('nobody@nowhere@agent', 'session-1') == []
 
 
+def test_seen_is_what_deliver_showed_that_session(tmpdir: TempDir) -> None:
+    comms = Comms(tmpdir.path)
+    comms.send(a_message('m1'))
+    comms.deliver(TO, 'session-1')
+    comms.send(a_message('m2'))
+    assert comms.seen(TO, 'session-1') == {'m1'}
+    assert comms.seen(TO, 'session-2') == set()
+
+
 def test_dispose_removes_a_drained_message_from_the_inbox(tmpdir: TempDir) -> None:
     comms = Comms(tmpdir.path)
     comms.send(a_message('m1'))

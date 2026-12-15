@@ -13,11 +13,12 @@ from chimera.commands.msg.drain import drain
 from chimera.commands.msg.store import mail
 from chimera.commands.msg.wait import INTERVAL, TIMED_OUT, OrphanedError, line, wait
 from chimera.comms import Comms, Message
-from tests.cli import Command, action_logs, full_capture
+from tests.cli import Command, action_logs, as_session, full_capture
 
 NOON = datetime(2026, 7, 13, 12, 0, tzinfo=timezone.utc)
 WAIT = 'chimera.commands.msg.wait.wait'
 ADDRESS = 'p@g@agent'
+SESSION = 'uuid-session'  # what tests.cli.as_session records
 
 
 class Enough(Exception):
@@ -26,12 +27,12 @@ class Enough(Exception):
     """
 
 
-def _seed(ws: Path, id: str, subject: str = 'ping') -> None:
+def _seed(ws: Path, id: str, subject: str = 'ping', to: str = ADDRESS) -> None:
     mail(ws).send(
         Message(
             id=id,
             sender='p@manager',
-            to=ADDRESS,
+            to=to,
             kind='message',
             subject=subject,
             body='.',
@@ -236,6 +237,88 @@ class TestOrphaned:
         compare(checked, expected=[[(os.getpid(), 1.0)]])
 
 
+class TestForASession:
+    # a recorded session waits on what it hasn't been shown: its seen/ ledger, which the
+    # delivery hook keeps, says that exactly — wherever the mail has been claimed
+
+    def test_wakes_on_mail_another_process_claimed(self, tmpdir: TempDir) -> None:
+        # a human's drain, a bridged husk's wait, a rival wait: claimed is not shown
+        ws = tmpdir.path
+        _seed(ws, 'm0')
+        drain(ws, ADDRESS)
+        compare(_ids(wait(ws, ADDRESS, session=SESSION, sleep=_never)), expected=['m0'])
+
+    def test_wakes_on_mail_shown_only_to_another_session(self, tmpdir: TempDir) -> None:
+        ws = tmpdir.path
+        _seed(ws, 'm0')
+        mail(ws).deliver(ADDRESS, 'another-session')
+        compare(_ids(wait(ws, ADDRESS, session=SESSION, sleep=_never)), expected=['m0'])
+
+    def test_ignores_what_it_was_shown_and_left_unacked(self, tmpdir: TempDir) -> None:
+        ws = tmpdir.path
+        _seed(ws, 'm0')
+        mail(ws).deliver(ADDRESS, SESSION)
+        with ShouldRaise(Enough):
+            wait(ws, ADDRESS, session=SESSION, sleep=_between_polls())
+
+    def test_what_it_reports_counts_as_shown(self, tmpdir: TempDir) -> None:
+        # so the next wait doesn't fire on it, and the hook doesn't inject it a second time
+        ws = tmpdir.path
+        _seed(ws, 'm0')
+        wait(ws, ADDRESS, session=SESSION, sleep=_never)
+        compare(mail(ws).deliver(ADDRESS, SESSION), expected=[])
+        with ShouldRaise(Enough):
+            wait(ws, ADDRESS, session=SESSION, sleep=_between_polls())
+
+    def test_wakes_on_an_arrival(self, tmpdir: TempDir) -> None:
+        ws = tmpdir.path
+        sleep = _between_polls(lambda: None, lambda: _seed(ws, 'm1'))
+        compare(_ids(wait(ws, ADDRESS, session=SESSION, sleep=sleep)), expected=['m1'])
+
+    def test_keeps_waiting_when_the_hook_shows_it_first(
+        self, tmpdir: TempDir, replace: Replacer
+    ) -> None:
+        ws = tmpdir.path
+        real = Comms.deliver
+        races = iter([True])
+
+        def hook_first(self: Comms, address: str, session: str) -> list[Message]:
+            if next(races, False):
+                real(self, address, session)  # the turn-start hook, a moment earlier
+            return real(self, address, session)
+
+        replace.on_class(Comms.deliver, hook_first)
+        _seed(ws, 'm0')
+        with ShouldRaise(Enough):
+            wait(ws, ADDRESS, session=SESSION, sleep=_between_polls())
+
+    def test_ignore_waiting_skips_what_was_unshown_at_the_start(self, tmpdir: TempDir) -> None:
+        ws = tmpdir.path
+        _seed(ws, 'm0')
+        sleep = _between_polls(lambda: None, lambda: _seed(ws, 'm1'))
+        found = wait(ws, ADDRESS, session=SESSION, ignore_waiting=True, sleep=sleep)
+        compare(_ids(found), expected=['m0', 'm1'])
+
+    def test_logs_each_delivery_with_the_session(self, tmpdir: TempDir) -> None:
+        ws = tmpdir.path
+        _seed(ws, 'm0')
+        with full_capture() as log:
+            wait(ws, ADDRESS, session=SESSION, sleep=_never)
+        log.check(
+            {
+                'level': 'INFO',
+                'message': 'comms: receive p@manager -> p@g@agent [message] ping (m0)',
+                **_fields('m0'),
+            },
+            {
+                'level': 'INFO',
+                'message': 'comms: deliver p@manager -> p@g@agent [message] ping (m0)',
+                **_fields('m0'),
+                'session': SESSION,
+            },
+        )
+
+
 class TestLogging:
     def test_a_wake_logs_each_claim(self, tmpdir: TempDir) -> None:
         ws = tmpdir.path
@@ -256,10 +339,18 @@ class TestLogging:
         log.check()
 
 
-def test_line_carries_id_parties_kind_and_subject(tmpdir: TempDir) -> None:
+def test_line_carries_id_parties_kind_subject_and_body(tmpdir: TempDir) -> None:
+    # all the woken turn is sure to see: a build whose hook doesn't run on it gets no body
     _seed(tmpdir.path, 'm1', subject='build red')
     [message] = mail(tmpdir.path).inbox(ADDRESS)
-    compare(line(message), expected='m1  p@manager → p@g@agent  [message] build red')
+    compare(line(message), expected='m1  p@manager → p@g@agent  [message] build red: .')
+
+
+def test_line_keeps_a_multiline_body_on_its_line() -> None:
+    message = Message(
+        id='m1', sender='a@@manager', to=ADDRESS, kind='request', subject='s', body='x\ny', ts=NOON
+    )
+    compare(line(message), expected='m1  a@@manager → p@g@agent  [request] s: x\\ny')
 
 
 class TestCLI:
@@ -289,9 +380,37 @@ class TestCLI:
             for id in ('m0', 'm1')
         ]
         command.run('msg', 'wait', ADDRESS).check(
-            output='m0  p@manager → p@g@agent  [message] ping\n'
-            'm1  p@manager → p@g@agent  [message] ping',
+            output='m0  p@manager → p@g@agent  [message] ping: .\n'
+            'm1  p@manager → p@g@agent  [message] ping: .',
             logging=[start, *received, end],
+        )
+
+    def test_a_session_waits_on_its_own_address_not_its_seat(
+        self, tmpdir: TempDir, command: Command, replace: Replacer
+    ) -> None:
+        # standing at the workspace root is the captain's seat; a reviewer session that
+        # wandered there must neither take the captain's mail nor miss its own
+        ws = as_session(tmpdir, replace, 'p@g@reviewer')
+        _seed(ws, 'm0', to='@@captain')
+        _seed(ws, 'm1', to='p@g@reviewer')
+        result = command.run('msg', 'wait')
+        compare(
+            result.output.captured.strip(),
+            expected='m1  p@manager → p@g@reviewer  [message] ping: .',
+        )
+        compare(_ids(mail(ws).inbox('@@captain', unread_only=True)), expected=['m0'])
+        compare(mail(ws).seen('p@g@reviewer', SESSION), expected={'m1'})
+
+    def test_with_no_session_waits_on_the_seat(
+        self, tmpdir: TempDir, command: Command, replace: Replacer
+    ) -> None:
+        ws = self._workspace(tmpdir, replace)
+        os.chdir(ws)
+        _seed(ws, 'm0', to='@@captain')
+        result = command.run('msg', 'wait')
+        compare(
+            result.output.captured.strip(),
+            expected='m0  p@manager → @@captain  [message] ping: .',
         )
 
     def test_blocks_until_an_arrival(
@@ -304,8 +423,8 @@ class TestCLI:
         result = command.run('msg', 'wait', ADDRESS, '--ignore-waiting', '--interval', '2')
         compare(
             result.output.captured.strip(),
-            expected='m0  p@manager → p@g@agent  [message] ping\n'
-            'm1  p@manager → p@g@agent  [message] ping',
+            expected='m0  p@manager → p@g@agent  [message] ping: .\n'
+            'm1  p@manager → p@g@agent  [message] ping: .',
         )
         compare(result.return_code, expected=0)
 

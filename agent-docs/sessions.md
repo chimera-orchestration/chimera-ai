@@ -325,8 +325,9 @@ asymmetry is on file, not as a suggestion.
   once, 2.1.346 (2026-12-14): a backgrounded `sleep 3` finished, the session was re-invoked
   with a task notification, and `hook deliver` logged a frame for that session at the same
   second. So `ch msg wait`, run as a background shell, wakes a session and gets its mail
-  injected. It claims what it reports all the same, so a build where the hook doesn't run
-  on that turn can't make the next wait fire on the same mail.
+  injected. It delivers what it reports through the same `seen/` ledger, bodies printed,
+  so a build where the hook doesn't run on that turn still shows the mail and can't make
+  the next wait fire on it.
 - **A Monitor is the wrong waiter.** Reported (not re-measured here): a Monitor expires
   after 30 minutes, so a quiet session spends a turn every half-hour re-arming it. Observed
   2026-12-14: two `ch msg watch` processes, reparented to pid 1, had run since 4–5 Dec in
