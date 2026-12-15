@@ -307,7 +307,13 @@ class Comms:
             directory = self._root / address / state
             if directory.is_dir():
                 paths.extend(directory.glob('*.json'))
-        return [_read(path) for path in sorted(paths, key=lambda p: p.name)]
+        found: list[Message] = []
+        for path in sorted(paths, key=lambda p: p.name):
+            try:
+                found.append(_read(path))
+            except FileNotFoundError:
+                continue  # claimed or disposed since the listing — no longer in that state
+        return found
 
 
 _SUBJECT_LIMIT = 60

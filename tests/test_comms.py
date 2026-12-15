@@ -1,10 +1,12 @@
 import os
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from threading import Barrier, Thread
 
 from testfixtures import LogCapture, Replacer, ShouldRaise, TempDir
 from testfixtures.loguru import LoguruSource
 
+from chimera import comms as comms_module
 from chimera.comms import Comms, Kind, Message, MessageNotFoundError, Priority, compose
 from tests.cli import full_capture
 
@@ -427,3 +429,22 @@ def test_concurrent_drainers_each_claim_a_message_once(tmpdir: TempDir) -> None:
         thread.join()
     everyone = sorted(mid for batch in claimed for mid in batch)
     assert everyone == [f'{n:02d}' for n in range(20)]  # each message claimed exactly once
+
+
+def test_inbox_skips_a_message_claimed_between_listing_and_reading(
+    tmpdir: TempDir, replace: Replacer
+) -> None:
+    # another process drains or acks between the glob and the read; a poll every few
+    # seconds forever must not die of that
+    comms = Comms(tmpdir.path)
+    comms.send(a_message('m1'))
+    comms.send(a_message('m2'))
+    real = comms_module._read
+
+    def claimed_first(path: Path) -> Message:
+        if path.stem == 'm1':
+            path.unlink()
+        return real(path)
+
+    replace.in_module(comms_module._read, claimed_first)
+    assert [message.id for message in comms.inbox(TO)] == ['m2']
