@@ -1,7 +1,12 @@
+import os
 import shutil
 import subprocess
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
+import psutil
+import pytest
 from testfixtures import Replacer, ShouldRaise, TempDir, compare
 from testfixtures.popen import MockPopen, Passthrough
 
@@ -124,3 +129,31 @@ class TestNoHostGitConfig:
             ],
             expected=[],
         )
+
+
+@pytest.fixture
+def child(tmpdir: TempDir) -> Iterator[int]:
+    with subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(60)'], cwd=tmpdir.path
+    ) as process:
+        try:
+            yield process.pid
+        finally:
+            process.kill()
+
+
+class TestNoHostProcesses:
+    def test_shows_only_what_stands_in_this_tests_directory(self, child: int) -> None:
+        # pytest itself is chdir'd into the test's directory
+        compare(sorted(p.pid for p in psutil.process_iter()), expected=sorted([os.getpid(), child]))
+
+    def test_skips_a_process_whose_cwd_it_cannot_read(self, child: int, replace: Replacer) -> None:
+        real = psutil.Process.cwd
+
+        def cwd(process: psutil.Process) -> str:
+            if process.pid == child:
+                raise psutil.AccessDenied(process.pid)
+            return real(process)
+
+        replace.on_class(psutil.Process.cwd, cwd)
+        compare([p.pid for p in psutil.process_iter()], expected=[os.getpid()])

@@ -33,7 +33,7 @@ from chimera.agents.claude import (
 )
 from chimera.config import UserError
 from chimera.processes import process_create_time
-from tests.spawn import Orphans, orphans, task_file
+from tests.spawn import Orphans, orphans, task_file, until
 
 
 def _registry(replace: Replacer, payload: str) -> MockPopen:
@@ -296,11 +296,9 @@ def _ready(process: subprocess.Popen[str], ready: Path) -> None:
     """
     Wait for a child to touch ``ready``: it has installed its signal handling by then.
     """
-    deadline = time.monotonic() + 10
-    while not ready.exists():
-        assert process.poll() is None, 'the child exited before it was ready'
-        assert time.monotonic() < deadline, 'the child never became ready'
-        time.sleep(0.01)
+    became = until(lambda: ready.exists() or process.poll() is not None, timeout=10)
+    assert became, 'the child never became ready'
+    assert ready.exists(), 'the child exited before it was ready'
 
 
 class TestStopRun:

@@ -4,7 +4,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -23,6 +23,16 @@ _SPAWN = (
 )
 
 SNAPSHOT = '.claude/shell-snapshots/snapshot-zsh-1-abc.sh'  # what claude's Bash wrapper sources
+
+
+def until(done: Callable[[], bool], timeout: float = 5, interval: float = 0.01) -> bool:
+    """
+    Poll ``done`` until it holds or ``timeout`` seconds pass; whether it held.
+    """
+    deadline = time.monotonic() + timeout
+    while not (held := done()) and time.monotonic() < deadline:
+        time.sleep(interval)
+    return held
 
 
 class Orphans:
@@ -79,10 +89,8 @@ class Orphans:
         )
         pid = self.spawn(['/bin/sh', '-c', wrapper], cwd, stdout=stdout)
         shell = psutil.Process(pid)
-        deadline = time.monotonic() + 5
-        while len(self._started(shell)) < children and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert len(self._started(shell)) >= children, f'{command!r} never started {children}'
+        started = until(lambda: len(self._started(shell)) >= children)
+        assert started, f'{command!r} never started {children}'
         return pid
 
     @staticmethod

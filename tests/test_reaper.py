@@ -17,7 +17,7 @@ from chimera.dry import Dry
 from chimera.processes import process_create_time
 from chimera.reaper import ENDED, Straggler, left_behind, owned, reap
 from tests.cli import full_capture
-from tests.spawn import SNAPSHOT, Orphans, orphans, running, task_file
+from tests.spawn import SNAPSHOT, Orphans, orphans, running, task_file, until
 
 ID = '3cbdf6b8-16f6-4dcc-87fe-a808a9c3b8c6'
 OTHER = '03228fbf-c344-4338-96f2-86422867f417'
@@ -56,8 +56,7 @@ def _ignores_sigterm(spawned: Orphans, cwd: Path) -> int:
         cwd,
         env={**os.environ, 'CLAUDE_CODE_SESSION_ID': ID},
     )
-    while not ready.exists():
-        pass  # the handler is installed before the file appears
+    assert until(ready.exists), 'never ready'  # the handler is installed before the file appears
     return pid
 
 
