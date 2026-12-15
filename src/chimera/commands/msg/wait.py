@@ -5,8 +5,9 @@ The way an idle session waits for mail: run once as a harness *background shell*
 exit re-invokes the session. A harness monitor is the wrong tool — it expires (claude's
 after 30 minutes), so every quiet half-hour costs a turn just to re-arm it, and its
 watcher outlives the session that armed it. A wait exits on mail, on ``timeout``, or
-when its parent process changes — the session that started it is gone, so nobody is left
-to wake. Observed 2026-12-14: two ``ch msg watch`` processes (the follow-the-inbox feed,
+once any process it was started under has gone — the session that started it is gone, so
+nobody is left to wake. Every ancestor, not just the parent: a harness wraps a background
+command in a shell, which outlives a harness killed with SIGKILL. Observed 2026-12-14: two ``ch msg watch`` processes (the follow-the-inbox feed,
 since removed) reparented to pid 1 had run for ten days in the worktrees of long-stopped
 agents.
 
@@ -30,10 +31,12 @@ The inbox is polled every ``interval`` seconds through the store's silent poll p
 import os
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from loguru import logger
 
+from chimera import processes
 from chimera.commands.msg.store import mail
 from chimera.comms import Message
 from chimera.config import UserError
@@ -58,7 +61,7 @@ def line(message: Message) -> str:
 
 class OrphanedError(UserError):
     """
-    The process that started the wait has exited, so nothing is left to wake.
+    A process the wait was started under has exited, so nothing is left to wake.
     """
 
     def __init__(self, address: str) -> None:
@@ -74,29 +77,29 @@ def wait(
     timeout: float | None = None,
     sleep: Callable[[float], None] | None = None,
     clock: Callable[[], float] | None = None,
-    parent: Callable[[], int] | None = None,
+    alive: Callable[[], bool] | None = None,
 ) -> list[Message]:
     """
     Block until ``address`` has undelivered mail, then claim and return it, oldest first.
 
     Returns an empty list once ``timeout`` seconds have passed without mail (``0`` polls
-    once). Raises :class:`OrphanedError` when the parent process changes. ``sleep``,
-    ``clock`` and ``parent`` default to ``time.sleep``, ``time.monotonic`` and
-    ``os.getppid``.
+    once). Raises :class:`OrphanedError`, claiming nothing, once ``alive`` is false — by
+    default, once any process in this one's :func:`~chimera.processes.lineage` at the
+    start has gone. ``sleep`` and ``clock`` default to ``time.sleep`` and
+    ``time.monotonic``.
     """
     sleep = sleep or time.sleep
     clock = clock or time.monotonic
-    parent = parent or os.getppid
+    alive = alive or partial(processes.lineage_intact, processes.lineage(os.getpid()))
     box = mail(workspace)
-    started_by = parent()
     waiting = {m.id for m in box.inbox(address, unread_only=True)} if ignore_waiting else set()
     deadline = None if timeout is None else clock() + timeout
     while True:
+        if not alive():
+            raise OrphanedError(address)
         if any(m.id not in waiting for m in box.inbox(address, unread_only=True)):
             if claimed := box.drain(address):
                 return claimed
-        if parent() != started_by:
-            raise OrphanedError(address)
         pause = interval
         if deadline is not None:
             remaining = deadline - clock()

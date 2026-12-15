@@ -2,6 +2,8 @@
 the current process (a harness typically runs a hook command through an intermediate
 shell, so the immediate parent pid alone doesn't name the real launcher)."""
 
+from typing import cast
+
 import psutil
 
 _MAX_ANCESTORS = 20
@@ -75,3 +77,27 @@ def process_ancestry(pid: int) -> list[dict[str, object]]:
             break
         current = parent_pid
     return chain
+
+
+def lineage(pid: int) -> list[tuple[int, float | None]]:
+    """
+    Every ancestor of ``pid`` as a ``(pid, create_time)`` pair, immediate parent first.
+    """
+    return [
+        (ancestor, process_create_time(ancestor))
+        for ancestor in (cast(int, entry['pid']) for entry in process_ancestry(pid))
+    ]
+
+
+def lineage_intact(ancestors: list[tuple[int, float | None]]) -> bool:
+    """
+    Whether every process in a :func:`lineage` is still running as the same process.
+
+    The whole chain, not just the parent: a harness runs a background command under its
+    own wrapper shell, which outlives a harness killed with SIGKILL, so only the
+    ancestors further up show that the session has gone.
+    """
+    return all(
+        psutil.pid_exists(pid) and same_process(created, process_create_time(pid))
+        for pid, created in ancestors
+    )

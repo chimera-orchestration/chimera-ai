@@ -331,7 +331,9 @@ asymmetry is on file, not as a suggestion.
   after 30 minutes, so a quiet session spends a turn every half-hour re-arming it. Observed
   2026-12-14: two `ch msg watch` processes, reparented to pid 1, had run since 4–5 Dec in
   the worktrees of long-stopped agents, and a third was still running that day. Hence
-  `msg watch` was removed, and `ch msg wait` exits once its parent process changes.
+  `msg watch` was removed, and `ch msg wait` exits once any process it was started under
+  has gone. Its parent alone isn't enough: claude (2.1.347) runs a background command as
+  `zsh -c …` under the session's worker, and that shell outlives a SIGKILLed worker.
 
 ### Listing skills without a model turn
 

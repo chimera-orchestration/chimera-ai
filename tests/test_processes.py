@@ -6,6 +6,8 @@ import psutil
 from testfixtures import Replacer, compare
 
 from chimera.processes import (
+    lineage,
+    lineage_intact,
     process_ancestry,
     process_create_time,
     psutil_parent_info,
@@ -122,3 +124,30 @@ class TestSameProcess:
         assert same_process(None, 1785347678.542948)
         assert same_process(1785347678.542948, None)
         assert same_process(None, None)
+
+
+class TestLineage:
+    def test_pairs_each_ancestor_with_its_creation_time(self, replace: Replacer) -> None:
+        replace.in_module(
+            process_ancestry, lambda pid: [{'pid': 10, 'name': 'sh'}, {'pid': 1, 'name': 'init'}]
+        )
+        replace.in_module(process_create_time, {10: 100.0, 1: None}.get)
+        compare(lineage(4242), expected=[(10, 100.0), (1, None)])
+
+    def test_this_process_is_intact(self) -> None:
+        assert lineage_intact(lineage(os.getpid()))
+
+    def test_broken_once_an_ancestor_exits(self, replace: Replacer) -> None:
+        # a SIGKILLed harness leaves its wrapper shell running, so the immediate parent
+        # alone never changes; the harness further up is what has gone
+        replace.in_module(psutil.pid_exists, lambda pid: pid != 20)
+        replace.in_module(process_create_time, lambda pid: 100.0)
+        assert not lineage_intact([(10, 100.0), (20, 100.0)])
+
+    def test_broken_when_a_pid_is_reused(self, replace: Replacer) -> None:
+        replace.in_module(process_create_time, lambda pid: 200.0)
+        assert not lineage_intact([(os.getpid(), 100.0)])
+
+    def test_an_unreadable_creation_time_checks_only_that_it_runs(self, replace: Replacer) -> None:
+        replace.in_module(process_create_time, lambda pid: None)
+        assert lineage_intact([(os.getpid(), None)])

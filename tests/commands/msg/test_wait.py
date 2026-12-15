@@ -7,6 +7,7 @@ from pathlib import Path
 from testfixtures import Replacer, ShouldRaise, TempDir, compare
 from testfixtures.mock import Mock
 
+from chimera import processes
 from chimera.commands.msg.dispose import dispose
 from chimera.commands.msg.drain import drain
 from chimera.commands.msg.store import mail
@@ -207,12 +208,32 @@ class TestTimeout:
 
 
 class TestOrphaned:
-    def test_gives_up_when_its_parent_exits(self, tmpdir: TempDir) -> None:
-        # a session that died leaves its wait reparented: nobody is left to wake, and a
-        # wait outliving its session is the leak that kept stopped agents looking busy
-        parents = iter([4242, 4242, 1])
+    def test_gives_up_once_its_session_has_gone(self, tmpdir: TempDir) -> None:
+        # nobody is left to wake, and a wait outliving its session is the leak that kept
+        # stopped agents looking busy
+        alive = iter([True, False])
         with ShouldRaise(OrphanedError(ADDRESS)):
-            wait(tmpdir.path, ADDRESS, sleep=lambda interval: None, parent=lambda: next(parents))
+            wait(tmpdir.path, ADDRESS, sleep=lambda interval: None, alive=lambda: next(alive))
+
+    def test_claims_nothing_for_a_session_that_has_gone(self, tmpdir: TempDir) -> None:
+        ws = tmpdir.path
+        _seed(ws, 'm0')
+        with ShouldRaise(OrphanedError(ADDRESS)):
+            wait(ws, ADDRESS, sleep=_never, alive=lambda: False)
+        compare(_ids(mail(ws).inbox(ADDRESS, unread_only=True)), expected=['m0'])
+
+    def test_watches_the_lineage_it_started_under(self, tmpdir: TempDir, replace: Replacer) -> None:
+        replace.in_module(processes.lineage, lambda pid: [(pid, 1.0)])
+        checked: list[list[tuple[int, float | None]]] = []
+
+        def intact(ancestors: list[tuple[int, float | None]]) -> bool:
+            checked.append(ancestors)
+            return False
+
+        replace.in_module(processes.lineage_intact, intact)
+        with ShouldRaise(OrphanedError(ADDRESS)):
+            wait(tmpdir.path, ADDRESS, sleep=_never)
+        compare(checked, expected=[[(os.getpid(), 1.0)]])
 
 
 class TestLogging:
@@ -313,8 +334,7 @@ class TestCLI:
         self, tmpdir: TempDir, command: Command, replace: Replacer
     ) -> None:
         self._workspace(tmpdir, replace)
-        parents = iter([4242, 1])
-        replace(target=os.getppid, container=os, name='getppid', replacement=lambda: next(parents))
+        replace.in_module(processes.lineage_intact, lambda ancestors: False)
         error = f'OrphanedError: {OrphanedError(ADDRESS)}'
         start, end = action_logs(
             'msg wait',
