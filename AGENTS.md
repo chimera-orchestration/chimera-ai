@@ -63,6 +63,8 @@ Read `agent-docs/lessons.md` at session start (may not exist yet, gitignored —
 
 **Red before green.** For a bug or a regression, the test that proves it comes *before* the fix — write it, run it, watch it fail for the reported reason. A test written afterwards has never been seen to fail, so it is not yet known to test anything. Read @agent-docs/unit-and-functional-testing.md, *Bugs and regressions*.
 
+**Coverage is never excluded.** No pragma or coverage-config exclusion: test the line or restructure it away. Read @agent-docs/unit-and-functional-testing.md, *Bugs and regressions*.
+
 **Git discipline.** Read @agent-docs/git-commits.md — covers commits, branching, and rebasing.
 
 ## Context File Hygiene

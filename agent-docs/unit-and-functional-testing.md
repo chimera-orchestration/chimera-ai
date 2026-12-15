@@ -108,6 +108,12 @@ was a manual check first, and every one of them was true when checked and untrue
 fence), test that it *fires*, and test what happens when the thing it depends on is missing —
 that is where the destructive cases live (a harness that cannot be consulted answering "empty").
 
+**Coverage is never excluded.** No `# pragma: no cover` or `no branch`, no `exclude_lines`,
+`exclude_also`, `omit` or plugin in the coverage config, and nothing per platform. A line
+the tests don't run is fixed by testing it, or by restructuring so the untestable branch
+doesn't exist. The one exception is the `if __name__ == '__main__':` guard in
+`src/chimera/__main__.py`. `tests/test_coverage.py` fails on any other.
+
 ## Grouping
 
 Group related tests into a class-based suite (`class TestResolveScope: ...`), never with
