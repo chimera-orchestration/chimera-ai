@@ -92,21 +92,22 @@ class TestStripRestrictedOptions:
         assert {'--offline', '--dry', '--project', '-p'} <= _option_names(rm)
 
 
+class TestMailCommands:
+    def test_waiting_is_the_only_way_to_hear_of_mail(self) -> None:
+        # a follow ends only at Ctrl-C, so a session could only run one under a monitor,
+        # which expires (a model turn per re-arm) and outlived the sessions that armed it
+        compare(
+            set(cast(TyperGroup, _leaf(get_command(app), 'msg')).commands),
+            expected={'ls', 'send', 'inbox', 'thread', 'ack', 'defer', 'drain', 'wait'},
+        )
+
+
 class TestStripRestrictedCommands:
     def test_removes_logtail(self) -> None:
         command = cast(TyperGroup, get_command(app))
         assert 'logtail' in command.commands  # present for a human…
         _strip_restricted_commands(command)
         assert 'logtail' not in command.commands  # …absent for any AI session
-
-    def test_leaves_a_session_waiting_for_mail_not_following_it(self) -> None:
-        # a follow only ends by Ctrl-C, so a session can only watch under a monitor — which
-        # expires, costing a model turn every quiet half-hour, and outlives the session
-        command = cast(TyperGroup, get_command(app))
-        _strip_restricted_commands(command)
-        msg = cast(TyperGroup, _leaf(command, 'msg'))
-        assert 'watch' not in msg.commands
-        assert 'wait' in msg.commands
 
     def test_leaves_the_rest_of_the_tree_alone(self) -> None:
         command = get_command(app)

@@ -375,7 +375,9 @@ def test_the_read_only_peeks_trace_at_debug_except_the_poll(tmpdir: TempDir) -> 
     comms = Comms(tmpdir.path)
     comms.send(a_message('m1'))
     with full_capture() as log:
-        comms.inbox(TO)  # the watch's poll primitive — silent, or two watches flood the log
+        comms.inbox(
+            TO
+        )  # msg wait's poll primitive — silent, or every waiting session floods the log
         comms.thread(TO, 'm1')
         comms.messages()
     log.check(

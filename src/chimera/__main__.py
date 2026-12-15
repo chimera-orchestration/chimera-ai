@@ -79,9 +79,8 @@ from chimera.commands.msg.store import mail
 from chimera.commands.msg.thread import thread as _msg_thread
 from chimera.commands.msg.wait import INTERVAL as _MSG_WAIT_INTERVAL
 from chimera.commands.msg.wait import TIMED_OUT as _MSG_WAIT_TIMED_OUT
+from chimera.commands.msg.wait import line as _msg_line
 from chimera.commands.msg.wait import wait as _msg_wait
-from chimera.commands.msg.watch import line as _msg_line
-from chimera.commands.msg.watch import watch as _msg_watch
 from chimera.commands.project.add import add as _project_add
 from chimera.commands.project.checkout import checkout as _project_checkout
 from chimera.commands.project.ls import projects as _projects
@@ -2036,30 +2035,6 @@ def msg_wait(
         raise typer.Exit(_MSG_WAIT_TIMED_OUT)
     for message in claimed:
         typer.echo(_msg_line(message))
-
-
-@msg_app.command(
-    'watch',
-    cls=LoggingCommand,
-    help='Follow an inbox, for a human: one line per newly arriving message (read-only, never '
-    'claims). Agents wait for mail with `ch msg wait` instead.',
-)
-@logs(_msg_watch)
-def msg_watch(
-    address: Annotated[
-        str | None, typer.Argument(help='Whose inbox (default: inferred from cwd)')
-    ] = None,
-    interval: Annotated[
-        float, typer.Option('--interval', help='Seconds between inbox polls')
-    ] = 1.0,
-) -> None:
-    who = address if address is not None else seat(Path.cwd())
-    feed = _msg_watch(resolve_workspace(Path.cwd()), who, interval=interval)
-    try:
-        for message in feed:  # typer.echo flushes per line — the line-buffered contract
-            typer.echo(_msg_line(message))
-    except KeyboardInterrupt:
-        pass  # the normal way a watch ends — a clean exit, so the end frame still logs
 
 
 archive_app = typer.Typer(help='The session archive at state/archive.db.')

@@ -10,7 +10,7 @@ from testfixtures.mock import Mock
 from chimera.commands.msg.dispose import dispose
 from chimera.commands.msg.drain import drain
 from chimera.commands.msg.store import mail
-from chimera.commands.msg.wait import INTERVAL, TIMED_OUT, OrphanedError, wait
+from chimera.commands.msg.wait import INTERVAL, TIMED_OUT, OrphanedError, line, wait
 from chimera.comms import Comms, Message
 from tests.cli import Command, action_logs, full_capture
 
@@ -233,6 +233,12 @@ class TestLogging:
         with full_capture() as log, ShouldRaise(Enough):
             wait(tmpdir.path, ADDRESS, sleep=_between_polls(lambda: None, lambda: None))
         log.check()
+
+
+def test_line_carries_id_parties_kind_and_subject(tmpdir: TempDir) -> None:
+    _seed(tmpdir.path, 'm1', subject='build red')
+    [message] = mail(tmpdir.path).inbox(ADDRESS)
+    compare(line(message), expected='m1  p@manager → p@g@agent  [message] build red')
 
 
 class TestCLI:

@@ -34,8 +34,7 @@ logs at INFO through :func:`log_action`: routing in the message text (who -> who
 subject, id — what a live tail shows) and :meth:`Message.log_fields` bound structured —
 so a message's whole journey is traceable from the log alone. Of the read-only peeks,
 thread/messages trace at DEBUG (below triage, like the git command trace); inbox is
-silent — it is the poll primitive of ``ch msg wait`` and ``ch msg watch`` (see
-:meth:`Comms.inbox`). Timestamps must
+silent — it is ``ch msg wait``'s poll primitive (see :meth:`Comms.inbox`). Timestamps must
 be timezone-aware.
 """
 
@@ -177,10 +176,9 @@ class Comms:
     def inbox(self, address: str, *, unread_only: bool = False) -> list[Message]:
         """The messages awaiting ``address``, oldest first: undrained plus (by default) undisposed.
 
-        Deliberately unlogged, even at DEBUG: this is ``ch msg wait``'s and ``watch``'s poll
-        primitive, and a quiet poll every few seconds is motion, not an outcome — callers with
-        an outcome to report (the one-shot ``ch msg inbox``, a watch's emission, a wait's
-        claim) log it themselves.
+        Deliberately unlogged, even at DEBUG: this is ``ch msg wait``'s poll primitive, and a
+        quiet poll every few seconds is motion, not an outcome — callers with an outcome to
+        report (the one-shot ``ch msg inbox``, a wait's claim) log it themselves.
         """
         states = ('new',) if unread_only else ('new', 'cur')
         return self._collect(address, states)
@@ -321,7 +319,7 @@ def log_action(action: str, message: Message, **extra: object) -> None:
     The text carries the routing (``comms: send <sender> -> <to> [<kind>] <subject> (<id>)``)
     because that's all a live tail shows; :meth:`Message.log_fields` rides bound (plus any
     ``extra``, e.g. deliver's ``session``), so the structured record stays whole. One
-    helper, so no site — the store's own or a caller's like ``ch msg watch`` — can drift
+    helper, so no site — the store's own or a caller's — can drift
     from either half. A subject past :data:`_SUBJECT_LIMIT` is elided in the text only —
     the bound field, like the body (which never enters the text), stays whole.
     """

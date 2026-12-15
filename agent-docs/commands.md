@@ -128,14 +128,11 @@ scratch on every call, so stripping has to happen on a tree we build and invoke 
 that only makes sense at a human's terminal is deleted from **every** AI session's tree —
 captain included, unlike the per-role allowlists, which narrow further but never grant these
 back (a test keeps the two sets disjoint). Same trigger, same absence-not-admonition
-semantics. Four today, each for a stated reason in the source beside them: `logtail`,
-`msg watch` and `prompt edit` all *block* — the first two following a log or an inbox until
-Ctrl-C, the last on `$EDITOR` — which is a dead end for an agent, and `dashboard` is `ls`'s
-colourised twin, whose ANSI is noise to something parsing text. A follow is worse than a dead
-end: a session can only run one under a harness monitor, which expires (a model turn per
-re-arm) and outlives the session. In each case the capability isn't lost, only the
-human-shaped door to it: read the JSONL, `ch msg wait`, write the template after
-`ch prompt init`, run `ch ls`.
+semantics. Three today, each for a stated reason in the source beside them: `logtail` and
+`prompt edit` both *block* — one following the log until Ctrl-C, the other on `$EDITOR` —
+which is a dead end for an agent, and `dashboard` is `ls`'s colourised twin, whose ANSI is
+noise to something parsing text. In each case the capability isn't lost, only the human-shaped
+door to it: read the JSONL, write the template after `ch prompt init`, run `ch ls`.
 
 The `--` passthrough tail is the one place this strip can't reach — `PassthroughCommand`
 splits it off before Click parses. Its fence is per-harness: each `Agent` subclass declares

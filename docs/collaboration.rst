@@ -143,8 +143,7 @@ A session runs it once as a background shell command, which costs no model
 turns while it waits; the shell exiting is what starts the session's next
 turn. It then handles and acks the mail, and runs ``ch msg wait`` again.
 Waiting under a harness monitor, or waking on a timer, spends a turn every
-time it fires whether or not mail came — which is why ``ch msg watch``, the
-follow-the-inbox feed, is yours alone: AI sessions don't have it.
+time it fires whether or not mail came, so a session should never do either.
 
 Mail that was undelivered when the wait started wakes it at once, so mail
 that landed while the session was busy is never left waiting. Mail already

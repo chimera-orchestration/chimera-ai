@@ -330,8 +330,8 @@ asymmetry is on file, not as a suggestion.
 - **A Monitor is the wrong waiter.** Reported (not re-measured here): a Monitor expires
   after 30 minutes, so a quiet session spends a turn every half-hour re-arming it. Observed
   2026-12-14: two `ch msg watch` processes, reparented to pid 1, had run since 4–5 Dec in
-  the worktrees of long-stopped agents. Hence `msg watch` is human-only and `ch msg wait`
-  exits once its parent process changes.
+  the worktrees of long-stopped agents, and a third was still running that day. Hence
+  `msg watch` was removed, and `ch msg wait` exits once its parent process changes.
 
 ### Listing skills without a model turn
 

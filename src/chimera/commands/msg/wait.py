@@ -6,8 +6,9 @@ exit re-invokes the session. A harness monitor is the wrong tool — it expires 
 after 30 minutes), so every quiet half-hour costs a turn just to re-arm it, and its
 watcher outlives the session that armed it. A wait exits on mail, on ``timeout``, or
 when its parent process changes — the session that started it is gone, so nobody is left
-to wake. Observed 2026-12-14: two ``ch msg watch`` processes reparented to pid 1 had run
-for ten days in the worktrees of long-stopped agents.
+to wake. Observed 2026-12-14: two ``ch msg watch`` processes (the follow-the-inbox feed,
+since removed) reparented to pid 1 had run for ten days in the worktrees of long-stopped
+agents.
 
 **What wakes it is undelivered mail** — anything in ``new/``, including mail already
 waiting when the wait starts. Mail that lands mid-turn, after the delivery hook ran, is
@@ -23,7 +24,7 @@ runs the delivery hook on the turn the exit starts. Claiming never silences: unt
 the hook still injects it into every turn of the recipient's sessions.
 
 The inbox is polled every ``interval`` seconds through the store's silent poll primitive
-(:meth:`chimera.comms.Comms.inbox`, ``ch msg watch``'s too): a quiet poll logs nothing.
+(:meth:`chimera.comms.Comms.inbox`): a quiet poll logs nothing.
 """
 
 import os
@@ -46,6 +47,13 @@ TIMED_OUT = 124
 """
 The exit code for a wait whose ``--timeout`` expired, as coreutils' ``timeout`` uses.
 """
+
+
+def line(message: Message) -> str:
+    """
+    The one-line rendering: id, sender, recipient, [kind] subject.
+    """
+    return f'{message.id}  {message.sender} → {message.to}  [{message.kind}] {message.subject}'
 
 
 class OrphanedError(UserError):
